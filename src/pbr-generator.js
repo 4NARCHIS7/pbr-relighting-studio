@@ -14,6 +14,21 @@
 
 export const NANO_BANANA_MODEL = 'gemini-nano-banana-3';
 
+export const ALLOWED_RASTER_MIMES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/jpg',
+  'image/webp',
+  'image/avif',
+  'image/bmp',
+  'image/gif',
+]);
+
+export function isAllowedRasterMime(mime) {
+  const clean = String(mime || '').split(';', 1)[0].trim().toLowerCase();
+  return ALLOWED_RASTER_MIMES.has(clean);
+}
+
 export const ALIGNMENT_PREAMBLE =
   'CRITICAL ALIGNMENT REQUIREMENT: Preserve the EXACT camera angle, framing, ' +
   'crop, aspect ratio, perspective, object positions, silhouettes, and ' +
@@ -184,6 +199,9 @@ export async function prepareSourcePhoto(source, maxLongEdge = 2048) {
   let displayName = 'scene.jpg';
 
   if (source instanceof Blob) {
+    if (source.type && !isAllowedRasterMime(source.type)) {
+      throw new Error(`Unsupported image type "${source.type}" (use PNG, JPEG, WebP, or AVIF)`);
+    }
     displayName = source.name || 'photo.jpg';
     tempUrl = URL.createObjectURL(source);
     try {
@@ -209,15 +227,30 @@ export async function prepareSourcePhoto(source, maxLongEdge = 2048) {
   c.width = width;
   c.height = height;
   const ctx = c.getContext('2d');
+  // Fill opaque black before compositing PNGs with transparency for deterministic JPEG output
+  ctx.fillStyle = '#000000';
+  ctx.fillRect(0, 0, width, height);
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'high';
   ctx.drawImage(img, 0, 0, width, height);
 
   const mimeType = 'image/jpeg';
-  const blob = await canvasToBlob(c, mimeType, 0.92);
+  let blob;
+  try {
+    blob = await canvasToBlob(c, mimeType, 0.92);
+  } finally {
+    c.width = 0;
+    c.height = 0;
+  }
   const base64 = await blobToBase64(blob);
   const previewUrl = URL.createObjectURL(blob);
-  const preparedImg = await loadImageElement(previewUrl);
+  let preparedImg;
+  try {
+    preparedImg = await loadImageElement(previewUrl);
+  } catch (err) {
+    URL.revokeObjectURL(previewUrl);
+    throw err;
+  }
 
   return {
     name: displayName,
@@ -234,26 +267,36 @@ export async function prepareSourcePhoto(source, maxLongEdge = 2048) {
 }
 
 /**
- * Extract the first inline image payload from a Gemini generateContent response.
- * Supports both camelCase (`inlineData`) and snake_case (`inline_data`).
+ * Extract the first non-thought raster inline image payload from a Gemini
+ * generateContent response. Supports both camelCase (`inlineData`) and
+ * snake_case (`inline_data`).
  */
 export function extractInlineImageFromGeminiResponse(payload) {
   const candidates = Array.isArray(payload?.candidates) ? payload.candidates : [];
   const textNotes = [];
+  let thoughtFallback = null;
 
   for (const candidate of candidates) {
     const parts = Array.isArray(candidate?.content?.parts) ? candidate.content.parts : [];
     for (const part of parts) {
       const inline = part?.inlineData || part?.inline_data;
       if (inline && inline.data) {
-        const mime = inline.mimeType || inline.mime_type || 'image/png';
-        return { mimeType: mime, base64: inline.data };
+        const rawMime = inline.mimeType || inline.mime_type || 'image/png';
+        const cleanMime = String(rawMime).split(';', 1)[0].trim().toLowerCase();
+        if (!isAllowedRasterMime(cleanMime)) continue;
+        if (part?.thought === true) {
+          if (!thoughtFallback) thoughtFallback = { mimeType: cleanMime, base64: inline.data };
+          continue;
+        }
+        return { mimeType: cleanMime, base64: inline.data };
       }
-      if (typeof part?.text === 'string' && part.text.trim()) {
+      if (typeof part?.text === 'string' && part.text.trim() && part?.thought !== true) {
         textNotes.push(part.text.trim());
       }
     }
   }
+
+  if (thoughtFallback) return thoughtFallback;
 
   const blockReason = payload?.promptFeedback?.blockReason;
   const finishReason = candidates[0]?.finishReason;
@@ -272,13 +315,28 @@ export function extractInlineImageFromGeminiResponse(payload) {
   );
 }
 
-function formatHttpError(status, payload, model) {
-  const apiMsg = payload?.error?.message || payload?.error || '';
-  if (status === 400 && /api[_ ]?key/i.test(String(apiMsg))) {
+function extractApiErrorMessage(payload, fallbackText = '') {
+  if (typeof payload?.error?.message === 'string' && payload.error.message.trim()) {
+    return payload.error.message.trim();
+  }
+  if (typeof payload?.error === 'string' && payload.error.trim()) {
+    return payload.error.trim();
+  }
+  if (typeof fallbackText === 'string' && fallbackText.trim()) {
+    return fallbackText.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+  }
+  return '';
+}
+
+function formatHttpError(status, payload, model, fallbackText = '') {
+  const apiMsg = extractApiErrorMessage(payload, fallbackText);
+  if (status === 400 && /api[_ ]?key/i.test(apiMsg)) {
     return 'Invalid Gemini API key (HTTP 400)';
   }
   if (status === 401 || status === 403) {
-    return apiMsg ? `API key or model access denied: ${apiMsg}` : `Access denied (HTTP ${status})`;
+    return apiMsg
+      ? `API key or model access denied (HTTP ${status}): ${apiMsg.slice(0, 160)}`
+      : `Access denied (HTTP ${status})`;
   }
   if (status === 404) {
     return `Model "${model}" unavailable for this key (HTTP 404) — verify Nano Banana 3 access in Google AI Studio`;
@@ -287,7 +345,7 @@ function formatHttpError(status, payload, model) {
     return 'Rate limit or quota exceeded (HTTP 429) — pause briefly and retry remaining maps';
   }
   if (apiMsg) {
-    return `HTTP ${status}: ${String(apiMsg).slice(0, 180)}`;
+    return `HTTP ${status}: ${apiMsg.slice(0, 180)}`;
   }
   return `Request failed with HTTP ${status}`;
 }
@@ -305,6 +363,7 @@ export async function requestMapFromGemini({
   mimeType,
   signal,
   useLocalProxy = false,
+  timeoutMs = 120_000,
 }) {
   const spec = PBR_MAP_SPECS[mapName];
   if (!spec) throw new Error(`Unknown PBR map: ${mapName}`);
@@ -314,12 +373,31 @@ export async function requestMapFromGemini({
     throw new Error('Invalid model ID');
   }
 
+  const reqController = new AbortController();
+  let timedOut = false;
+  const onParentAbort = () => reqController.abort();
+  if (signal) {
+    if (signal.aborted) {
+      const abortErr = new DOMException('Aborted', 'AbortError');
+      throw abortErr;
+    }
+    signal.addEventListener('abort', onParentAbort, { once: true });
+  }
+  const timer = setTimeout(() => {
+    timedOut = true;
+    reqController.abort();
+  }, timeoutMs);
+
   let res;
+  let rawText = '';
   try {
     if (useLocalProxy) {
       res = await fetch('./__api/generate-map', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'X-PBR-Studio': '1',
+        },
         body: JSON.stringify({
           apiKey: apiKey || '',
           model: cleanModel,
@@ -328,7 +406,7 @@ export async function requestMapFromGemini({
           imageBase64,
           mimeType,
         }),
-        signal,
+        signal: reqController.signal,
       });
     } else {
       const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(cleanModel)}:generateContent`;
@@ -351,19 +429,40 @@ export async function requestMapFromGemini({
             responseModalities: ['IMAGE'],
           },
         }),
-        signal,
+        signal: reqController.signal,
       });
     }
+    rawText = await res.text();
   } catch (err) {
-    if (err?.name === 'AbortError') throw err;
+    if (timedOut) {
+      const tErr = new Error(`Gemini API request timed out after ${Math.round(timeoutMs / 1000)}s`);
+      tErr.status = 504;
+      throw tErr;
+    }
+    if (err?.name === 'AbortError' || signal?.aborted) throw err;
     throw new Error(
       'Network error reaching Gemini API — check internet/VPN access to generativelanguage.googleapis.com or run scripts/dev_server.py locally'
     );
+  } finally {
+    clearTimeout(timer);
+    if (signal) signal.removeEventListener('abort', onParentAbort);
   }
 
-  const payload = await res.json().catch(() => ({}));
+  let payload = null;
+  try {
+    payload = rawText ? JSON.parse(rawText) : null;
+  } catch {
+    payload = null;
+  }
+
   if (!res.ok) {
-    throw new Error(formatHttpError(res.status, payload, cleanModel));
+    const httpErr = new Error(formatHttpError(res.status, payload, cleanModel, rawText));
+    httpErr.status = res.status;
+    throw httpErr;
+  }
+
+  if (!payload || typeof payload !== 'object') {
+    throw new Error('Gemini API returned a non-JSON response (HTTP 200)');
   }
 
   return extractInlineImageFromGeminiResponse(payload);
@@ -379,12 +478,21 @@ export async function postProcessGeneratedMap({
   targetWidth,
   targetHeight,
   grayscale,
+  mapName = '',
 }) {
-  const rawImg = await loadImageElement(`data:${mimeType};base64,${base64}`);
+  const cleanMime = String(mimeType || 'image/png').split(';', 1)[0].trim().toLowerCase();
+  if (!isAllowedRasterMime(cleanMime)) {
+    throw new Error(`Unsupported generated image MIME type: ${cleanMime}`);
+  }
+  const rawImg = await loadImageElement(`data:${cleanMime};base64,${base64}`);
   const c = document.createElement('canvas');
   c.width = targetWidth;
   c.height = targetHeight;
   const ctx = c.getContext('2d', { willReadFrequently: Boolean(grayscale) });
+
+  // Fill map-appropriate opaque background so transparent PNG fringes never become white halos
+  ctx.fillStyle = mapName === 'normal' ? '#8080ff' : '#000000';
+  ctx.fillRect(0, 0, targetWidth, targetHeight);
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'high';
   ctx.drawImage(rawImg, 0, 0, targetWidth, targetHeight);
@@ -402,10 +510,21 @@ export async function postProcessGeneratedMap({
     ctx.putImageData(imgData, 0, 0);
   }
 
-  const blob = await canvasToBlob(c, 'image/png');
+  let blob;
+  try {
+    blob = await canvasToBlob(c, 'image/png');
+  } finally {
+    c.width = 0;
+    c.height = 0;
+  }
   const objectUrl = URL.createObjectURL(blob);
-  const image = await loadImageElement(objectUrl);
-  return { blob, objectUrl, image };
+  try {
+    const image = await loadImageElement(objectUrl);
+    return { blob, objectUrl, image };
+  } catch (err) {
+    URL.revokeObjectURL(objectUrl);
+    throw err;
+  }
 }
 
 // =============================================================================
@@ -437,6 +556,9 @@ function crc32(bytes) {
  * Build an uncompressed PKZIP Blob from `[{ name: string, bytes: Uint8Array }]`.
  */
 export function buildStoreZip(entries) {
+  if (!Array.isArray(entries) || entries.length > 0xffff) {
+    throw new Error('ZIP archive exceeds 65,535 entry limit');
+  }
   const enc = new TextEncoder();
   const localParts = [];
   const centralParts = [];
@@ -454,9 +576,15 @@ export function buildStoreZip(entries) {
 
   for (const entry of entries) {
     const nameBytes = enc.encode(entry.name);
+    if (nameBytes.length > 0xffff) {
+      throw new Error(`ZIP filename too long: ${entry.name.slice(0, 40)}`);
+    }
     const data = entry.bytes instanceof Uint8Array ? entry.bytes : new Uint8Array(entry.bytes);
     const checksum = crc32(data);
     const size = data.byteLength;
+    if (size > 0xffffffff || offset > 0xffffffff || offset + 30 + nameBytes.length + size > 0xffffffff) {
+      throw new Error('ZIP32 archive size exceeds 4 GiB limit');
+    }
 
     // Local file header (30 bytes + filename)
     const lh = new Uint8Array(30 + nameBytes.length);

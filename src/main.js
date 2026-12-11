@@ -11,6 +11,7 @@
 import {
   NANO_BANANA_MODEL,
   PBR_MAP_SPECS,
+  isAllowedRasterMime,
   prepareSourcePhoto,
   requestMapFromGemini,
   postProcessGeneratedMap,
@@ -149,7 +150,9 @@ const uniforms = {};
 const textures = {};
 const loadedImages = {};
 const activeObjectUrls = {};
+const mapLoadSeq = {};
 let hasOriginalPhoto = false;
+let isDemoSceneActive = true;
 
 // Multi-pass HDR framebuffers
 let fboState = {
@@ -183,12 +186,12 @@ let reelPendingRecordStart = false;
 const REEL_DURATION = 28.6;
 
 let mediaRecorder = null;
-let recordedChunks = [];
 let recStartTime = 0;
 let recTimerHandle = null;
 let hudWasHiddenBeforeRec = false;
 let recFilenamePrefix = 'relighting-studio';
 let toastTimeout = null;
+let dragDepth = 0;
 
 // Local server capabilities (probed only on loopback so static hosts get zero 404s)
 const serverCaps = {
@@ -200,6 +203,8 @@ const serverCaps = {
 // BYOK AI Map Generator runtime state
 const AI_SESSION_KEY_STORAGE = 'pbr_studio_gemini_key_session';
 let aiSourcePhoto = null;
+let aiSourceIsNewScene = false;
+let aiStageReqSeq = 0;
 let aiPhotoSeq = 0;
 let aiAppliedPhotoSeq = 0;
 let aiAbortController = null;
@@ -543,12 +548,15 @@ function createPlaceholderTexture(mapName) {
 
 function resetTextureToPlaceholder(mapName) {
   delete loadedImages[mapName];
+  if (mapName === 'original') {
+    hasOriginalPhoto = false;
+  }
   if (activeObjectUrls[mapName]) {
     URL.revokeObjectURL(activeObjectUrls[mapName]);
     delete activeObjectUrls[mapName];
   }
   const tex = textures[mapName];
-  if (tex && gl) {
+  if (tex && gl && !glContextLost && !gl.isContextLost()) {
     gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, getPlaceholderPixel(mapName));
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
@@ -733,19 +741,39 @@ async function loadImage(url) {
   });
 }
 
-async function loadMapFromDefaults(mapName) {
+function isLoopbackOrigin() {
+  const host = window.location.hostname;
+  return host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || host === '::1';
+}
+
+let cachedDefaultPrefix = null;
+
+async function loadMapFromDefaults(mapName, { bustCache = false } = {}) {
+  const seq = (mapLoadSeq[mapName] || 0) + 1;
+  mapLoadSeq[mapName] = seq;
+
   const exts = mapName === 'original' ? ['jpeg', 'jpg', 'png', 'webp'] : ['png', 'webp', 'jpg', 'jpeg'];
-  const prefixes = ['./maps', './public/maps'];
-  const stamp = Date.now();
+  const prefixes = cachedDefaultPrefix
+    ? [cachedDefaultPrefix, ...['./maps', './public/maps'].filter((p) => p !== cachedDefaultPrefix)]
+    : ['./maps', './public/maps'];
+  const query = bustCache || isLoopbackOrigin() ? `?t=${Date.now()}` : '';
+
   for (const prefix of prefixes) {
     for (const ext of exts) {
-      const url = `${prefix}/${mapName}.${ext}`;
+      const url = `${prefix}/${mapName}.${ext}${query}`;
       try {
-        const img = await loadImage(`${url}?t=${stamp}`);
+        const img = await loadImage(url);
+        if (mapLoadSeq[mapName] !== seq) return false;
+        cachedDefaultPrefix = prefix;
+        if (activeObjectUrls[mapName]) {
+          URL.revokeObjectURL(activeObjectUrls[mapName]);
+          delete activeObjectUrls[mapName];
+        }
         uploadTextureImage(mapName, img);
-        updateDropzoneThumb(mapName, `${url}?t=${stamp}`);
+        updateDropzoneThumb(mapName, url);
         return true;
       } catch {
+        if (mapLoadSeq[mapName] !== seq) return false;
         // Try next extension / path
       }
     }
@@ -761,21 +789,39 @@ function updateDropzoneThumb(mapName, src) {
 }
 
 async function loadMapFromFile(mapName, file) {
-  if (!file || !file.type.startsWith('image/')) {
-    showToast(`Ignored non-image file for ${mapName}`);
+  if (offlineRendering) return;
+  if (aiRunning) {
+    showToast('Wait for or cancel AI map generation before replacing maps');
     return;
   }
-  if (activeObjectUrls[mapName]) {
-    URL.revokeObjectURL(activeObjectUrls[mapName]);
+  if (!file || !isAllowedRasterMime(file.type)) {
+    showToast(`Ignored unsupported file for ${mapName} (use PNG, JPEG, WebP, or AVIF)`);
+    return;
   }
+  const seq = (mapLoadSeq[mapName] || 0) + 1;
+  mapLoadSeq[mapName] = seq;
+
   const objectUrl = URL.createObjectURL(file);
-  activeObjectUrls[mapName] = objectUrl;
   try {
     const img = await loadImage(objectUrl);
+    if (mapLoadSeq[mapName] !== seq) {
+      URL.revokeObjectURL(objectUrl);
+      return;
+    }
+    if (activeObjectUrls[mapName]) {
+      URL.revokeObjectURL(activeObjectUrls[mapName]);
+    }
+    activeObjectUrls[mapName] = objectUrl;
+    if (isDemoSceneActive && mapName !== 'original') {
+      // Dropping custom non-demo maps without a matching original photo clears stale demo original.jpeg
+      isDemoSceneActive = false;
+      resetTextureToPlaceholder('original');
+    }
     uploadTextureImage(mapName, img);
     updateDropzoneThumb(mapName, objectUrl);
     showToast(`Loaded ${mapName} (${img.naturalWidth}×${img.naturalHeight})`);
   } catch (err) {
+    URL.revokeObjectURL(objectUrl);
     console.error(err);
     showToast(`Failed to decode ${file.name}`);
   }
@@ -785,6 +831,8 @@ async function loadMapFromFile(mapName, file) {
 // Aspect-Ratio-Locked Full-Viewport Canvas Sizing
 // -----------------------------------------------------------------------------
 function updateCanvasLayout() {
+  if (offlineRendering) return;
+
   const vw = window.innerWidth;
   const vh = window.innerHeight;
   const imgAspect = sceneWidth / sceneHeight;
@@ -804,8 +852,6 @@ function updateCanvasLayout() {
   canvasWrap.style.height = `${displayH}px`;
 
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
-  // Cap live interactive buffer at 1440px (1440x1080 = 3.16x fewer pixels than 2560px on Retina)
-  // so live preview & mouse lighting run locked at 60 FPS; offline MP4 locks to 1600x1200 cinema!
   const maxDim = 1440;
   let bufW = Math.round(displayW * dpr);
   let bufH = Math.round(displayH * dpr);
@@ -813,15 +859,18 @@ function updateCanvasLayout() {
   bufW = Math.max(1, Math.round(bufW * scale));
   bufH = Math.max(1, Math.round(bufH * scale));
 
+  const isRecordingNow = Boolean(mediaRecorder && mediaRecorder.state === 'recording');
   if (canvas.width !== bufW || canvas.height !== bufH) {
     canvas.width = bufW;
     canvas.height = bufH;
     overlayCanvas.width = bufW;
     overlayCanvas.height = bufH;
-    exportCanvas.width = bufW;
-    exportCanvas.height = bufH;
+    if (!isRecordingNow) {
+      exportCanvas.width = bufW;
+      exportCanvas.height = bufH;
+    }
   }
-  if (gl) {
+  if (gl && !glContextLost && !gl.isContextLost()) {
     resizeFramebuffers(canvas.width, canvas.height);
   }
   updateLightReticle();
@@ -1237,9 +1286,8 @@ function drawVfxOverlay() {
   const isManualWipe = !reelActive && state.wipeProgress > 0.001 && state.wipeProgress < 0.999;
   if (!reelActive && !isManualWipe) return;
 
-  // Sized for a ~390px-wide phone feed: at 1080p the main line is 30px, kicker 20px
-  // (~8 / ~5.4 CSS px on an iPhone), never below 0.80 alpha. One fixed top-left anchor.
-  const s = Math.max(h / 1080, 0.55);
+  // Scale uniformly from both width and height so portrait/narrow scenes never clip pills
+  const s = Math.max(Math.min(w / 1440, h / 1080), 0.45);
   const monoFont = '"SF Mono", "JetBrains Mono", ui-monospace, Menlo, monospace';
   const marginX = 36 * s;
   const marginY = 34 * s;
@@ -1361,48 +1409,53 @@ function drawVfxOverlay() {
   overlayCtx.restore();
 }
 
-// Review helper: window.reelSeek(4.6) freezes the Director's Cut on that second,
-// window.reelSeek(null) resumes playback.
-window.reelSeek = (t) => {
-  if (!reelActive) startReel(false);
-  if (t === null || t === undefined) {
-    reelPaused = false;
-    return;
-  }
-  reelPaused = true;
-  reelElapsed = Number(t);
-  applyReelAtTime(reelElapsed);
-};
+// Expose look-dev debug hooks only on loopback or when explicitly requested via ?debug=1
+if (isLoopbackOrigin() || new URLSearchParams(window.location.search).has('debug')) {
+  window.reelSeek = (t) => {
+    if (!reelActive) startReel(false);
+    if (t === null || t === undefined) {
+      reelPaused = false;
+      return;
+    }
+    reelPaused = true;
+    reelElapsed = Number(t);
+    applyReelAtTime(reelElapsed);
+  };
 
-// Look-dev helper for testing light positions the UI sliders can't reach (e.g. z < 0.02):
-//   const s = window.studioDebug.state; s.lightZ = -0.1; window.studioDebug.frame();
-//   window.studioDebug.snapshot() -> PNG data URL of the current frame (beauty + overlay)
-window.studioDebug = {
-  state,
-  practical,
-  reelComposite,
-  frame() {
-    drawFrame(false);
-  },
-  snapshot(maxWidth = 960) {
-    drawFrame(false);
-    const scale = Math.min(1, maxWidth / canvas.width);
-    const c = document.createElement('canvas');
-    c.width = Math.round(canvas.width * scale);
-    c.height = Math.round(canvas.height * scale);
-    const ctx = c.getContext('2d');
-    ctx.drawImage(canvas, 0, 0, c.width, c.height);
-    ctx.drawImage(overlayCanvas, 0, 0, c.width, c.height);
-    return c.toDataURL('image/jpeg', 0.9);
-  },
-};
+  window.studioDebug = {
+    state,
+    practical,
+    reelComposite,
+    frame() {
+      drawFrame(false);
+    },
+    snapshot(maxWidth = 960) {
+      drawFrame(false);
+      const scale = Math.min(1, maxWidth / canvas.width);
+      const c = document.createElement('canvas');
+      c.width = Math.round(canvas.width * scale);
+      c.height = Math.round(canvas.height * scale);
+      const ctx = c.getContext('2d');
+      ctx.drawImage(canvas, 0, 0, c.width, c.height);
+      ctx.drawImage(overlayCanvas, 0, 0, c.width, c.height);
+      const dataUrl = c.toDataURL('image/jpeg', 0.9);
+      c.width = 0;
+      c.height = 0;
+      return dataUrl;
+    },
+  };
+}
 
 function stopReel() {
   if (!reelActive) return;
+  const wasRecordingOneShot = reelRecordOneShot;
   reelActive = false;
   reelPaused = false;
   reelRecordOneShot = false;
   reelPendingRecordStart = false;
+  if (wasRecordingOneShot && mediaRecorder && mediaRecorder.state === 'recording') {
+    stopRecording();
+  }
   document.body.classList.remove('is-reel-active');
   state.wipeProgress = 0.0;
   state.camZoom = 1.0;
@@ -1432,7 +1485,7 @@ function startReel(recordOneShot = false) {
   applyReelAtTime(0);
 
   if (recordOneShot) {
-    recFilenamePrefix = 'notmarat-pbr-x-master-28_6s';
+    recFilenamePrefix = isDemoSceneActive ? 'notmarat-pbr-x-master-28_6s' : 'pbr-relighting-cut-28_6s';
   }
 }
 
@@ -1837,15 +1890,16 @@ function render(now) {
     updateLightReticle();
   }
 
+  let finishedOneShotReel = false;
   if (reelActive) {
     if (reelPendingRecordStart) {
       applyReelAtTime(0);
     } else {
       if (!reelPaused) reelElapsed += dt;
       if (reelRecordOneShot && reelElapsed >= REEL_DURATION) {
-        applyReelAtTime(0);
-        stopRecording();
-        stopReel();
+        // Render final Hero Hold frame cleanly before stopping recording (never flash t=0!)
+        applyReelAtTime(REEL_DURATION);
+        finishedOneShotReel = true;
       } else {
         applyReelAtTime(reelElapsed);
       }
@@ -1876,12 +1930,19 @@ function render(now) {
 
   if (reelPendingRecordStart) {
     reelPendingRecordStart = false;
-    startRecording();
+    const started = startRecording(true);
+    if (!started) stopReel();
   } else if (isRecordingNow) {
     exportCtx.drawImage(canvas, 0, 0);
     if (state.showVfxLabels && state.debugMode === 0) {
       exportCtx.drawImage(overlayCanvas, 0, 0);
     }
+    if (finishedOneShotReel) {
+      stopRecording();
+      stopReel();
+    }
+  } else if (finishedOneShotReel) {
+    stopReel();
   }
 
   requestAnimationFrame(render);
@@ -1955,9 +2016,13 @@ function syncDynamicReelUi() {
 }
 
 function setDebugMode(mode) {
+  if (offlineRendering && mode !== 0) return;
+  if (mode !== 0 && reelActive) stopReel();
   state.debugMode = mode;
   document.querySelectorAll('#debug-modes .mode-btn').forEach((btn) => {
-    btn.classList.toggle('active', Number(btn.dataset.mode) === mode);
+    const active = Number(btn.dataset.mode) === mode;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-pressed', active ? 'true' : 'false');
   });
 }
 
@@ -1966,7 +2031,9 @@ function setLightColor(hex) {
   document.getElementById('light-color').value = state.lightColor;
   document.getElementById('val-light-color').textContent = state.lightColor.toUpperCase();
   document.querySelectorAll('.swatch').forEach((sw) => {
-    sw.classList.toggle('active', sw.dataset.color.toLowerCase() === state.lightColor);
+    const active = sw.dataset.color.toLowerCase() === state.lightColor;
+    sw.classList.toggle('active', active);
+    sw.setAttribute('aria-pressed', active ? 'true' : 'false');
   });
   updateLightReticle();
 }
@@ -2003,23 +2070,33 @@ function toggleHud(forceHidden) {
   document.body.classList.toggle('hud-hidden', hidden);
 }
 
+function resetGlobalDragOverlay() {
+  dragDepth = 0;
+  globalDropOverlay.classList.remove('visible');
+}
+
 function bindControls() {
-  // Sliders
+  // Sliders (capture value BEFORE stopReel() so stopReel's UI sync never discards the change)
   sliderSpecs.forEach(({ id, key, out, fmt, onChange }) => {
     const input = document.getElementById(id);
     const outEl = document.getElementById(out);
     input.addEventListener('input', () => {
-      if (reelActive && key !== 'showGizmo') stopReel();
+      if (offlineRendering) return;
       const val = parseFloat(input.value);
+      if (reelActive && key !== 'showGizmo') stopReel();
       state[key] = val;
+      input.value = String(val);
       outEl.textContent = fmt(val);
       if (onChange) onChange();
     });
   });
 
-  // Presets & 12s Reel buttons
+  // Presets & 28.6s Cut buttons
   document.querySelectorAll('.preset-btn').forEach((btn) => {
-    btn.addEventListener('click', () => applyPreset(btn.dataset.preset));
+    btn.addEventListener('click', () => {
+      if (offlineRendering) return;
+      applyPreset(btn.dataset.preset);
+    });
   });
 
   reelPreviewBtn.addEventListener('click', () => {
@@ -2045,17 +2122,25 @@ function bindControls() {
   // Toggles
   const autoAnimateEl = document.getElementById('auto-animate');
   autoAnimateEl.addEventListener('change', () => {
-    if (autoAnimateEl.checked && reelActive) stopReel();
-    state.autoAnimate = autoAnimateEl.checked;
+    if (offlineRendering) {
+      autoAnimateEl.checked = false;
+      return;
+    }
+    const checked = autoAnimateEl.checked;
+    if (checked && reelActive) stopReel();
+    state.autoAnimate = checked;
+    autoAnimateEl.checked = checked;
   });
 
   const flipNormalXEl = document.getElementById('flip-normal-x');
   flipNormalXEl.addEventListener('change', () => {
+    if (offlineRendering) return;
     state.flipNormalX = flipNormalXEl.checked;
   });
 
   const flipNormalYEl = document.getElementById('flip-normal-y');
   flipNormalYEl.addEventListener('change', () => {
+    if (offlineRendering) return;
     state.flipNormalY = flipNormalYEl.checked;
   });
 
@@ -2072,18 +2157,22 @@ function bindControls() {
     }
   });
 
-  // Color pickers & swatches
+  // Color pickers & swatches (capture picked hex BEFORE stopReel)
   document.getElementById('light-color').addEventListener('input', (e) => {
+    if (offlineRendering) return;
+    const picked = e.target.value;
     if (reelActive) stopReel();
-    setLightColor(e.target.value);
+    setLightColor(picked);
   });
 
   document.getElementById('practical-color').addEventListener('input', (e) => {
+    if (offlineRendering) return;
     setPracticalColor(e.target.value);
   });
 
   document.querySelectorAll('.swatch').forEach((sw) => {
     sw.addEventListener('click', () => {
+      if (offlineRendering) return;
       if (reelActive) stopReel();
       setLightColor(sw.dataset.color);
     });
@@ -2100,6 +2189,7 @@ function bindControls() {
 
   // Reset
   document.getElementById('reset-btn').addEventListener('click', () => {
+    if (offlineRendering) return;
     stopReel();
     Object.assign(state, DEFAULTS);
     document.querySelectorAll('.preset-btn').forEach((b) => b.classList.remove('active'));
@@ -2119,6 +2209,7 @@ function bindControls() {
   }
 
   canvas.addEventListener('pointermove', (e) => {
+    if (offlineRendering) return;
     if ((state.autoAnimate || reelActive) && e.buttons === 0) return;
     if (e.buttons !== 0) {
       if (reelActive) stopReel();
@@ -2131,6 +2222,12 @@ function bindControls() {
   });
 
   canvas.addEventListener('pointerdown', (e) => {
+    if (offlineRendering) return;
+    try {
+      canvas.setPointerCapture(e.pointerId);
+    } catch {
+      // Optional on synthetic pointer events
+    }
     if (reelActive) stopReel();
     if (state.autoAnimate) {
       state.autoAnimate = false;
@@ -2143,14 +2240,16 @@ function bindControls() {
   window.addEventListener(
     'wheel',
     (e) => {
-      if (e.target && e.target.closest && e.target.closest('#control-panel')) return;
+      if (offlineRendering || e.ctrlKey) return;
+      const targetEl = e.target instanceof Element ? e.target : e.target?.parentElement;
+      if (targetEl?.closest('#control-panel')) return;
       e.preventDefault();
       if (reelActive) stopReel();
       if (state.autoAnimate) {
         state.autoAnimate = false;
         document.getElementById('auto-animate').checked = false;
       }
-      const rawY = e.deltaMode === 1 ? e.deltaY * 18 : e.deltaY;
+      const rawY = e.deltaMode === 1 ? e.deltaY * 18 : e.deltaMode === 2 ? e.deltaY * 120 : e.deltaY;
       const delta = clamp(-rawY * 0.0016, -0.08, 0.08);
       state.lightZ = clamp(state.lightZ + delta, 0.02, 1.15);
       syncLightZUi();
@@ -2161,13 +2260,19 @@ function bindControls() {
 
   // Keyboard shortcuts (e.code works on both EN and RU keyboard layouts!)
   window.addEventListener('keydown', (e) => {
+    if (offlineRendering || e.metaKey || e.ctrlKey || e.altKey) return;
+    const target = e.target instanceof Element ? e.target : null;
     if (
-      e.target.matches(
+      target?.matches(
         'input[type="text"], input[type="password"], input[type="search"], input[type="url"], textarea, select'
       )
     ) {
       return;
     }
+
+    const isInteractiveEl = Boolean(
+      target?.matches('button, a, summary, input, label[tabindex], [role="button"]')
+    );
 
     if (
       e.code === 'KeyW' ||
@@ -2177,6 +2282,7 @@ function bindControls() {
       e.code === 'ShiftLeft' ||
       e.code === 'ShiftRight'
     ) {
+      if ((e.code === 'ArrowUp' || e.code === 'ArrowDown') && isInteractiveEl) return;
       if (e.code === 'ArrowUp' || e.code === 'ArrowDown') e.preventDefault();
       heldKeys.add(e.code);
       return;
@@ -2186,6 +2292,7 @@ function bindControls() {
       e.preventDefault();
       toggleHud();
     } else if (e.code === 'Space') {
+      if (isInteractiveEl) return;
       e.preventDefault();
       if (reelActive) stopReel();
       state.autoAnimate = !state.autoAnimate;
@@ -2202,7 +2309,13 @@ function bindControls() {
     }
   });
 
-  window.addEventListener('keyup', (e) => heldKeys.delete(e.code));
+  window.addEventListener('keyup', (e) => {
+    if (e.code === 'MetaLeft' || e.code === 'MetaRight') {
+      heldKeys.clear();
+      return;
+    }
+    heldKeys.delete(e.code);
+  });
   window.addEventListener('blur', () => heldKeys.clear());
 
   // Individual 7-map Dropzones
@@ -2217,6 +2330,13 @@ function bindControls() {
       }
     });
 
+    dz.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        fileInput.click();
+      }
+    });
+
     dz.addEventListener('dragover', (e) => {
       e.preventDefault();
       e.stopPropagation();
@@ -2227,50 +2347,72 @@ function bindControls() {
       e.preventDefault();
       e.stopPropagation();
       dz.classList.remove('dragover');
-      globalDropOverlay.classList.remove('visible');
+      resetGlobalDragOverlay();
       const file = e.dataTransfer?.files?.[0];
       if (file) loadMapFromFile(mapName, file);
     });
   });
 
   // Global viewport multi-file Drag-and-Drop (auto-match all 7 map names)
-  let dragDepth = 0;
   window.addEventListener('dragenter', (e) => {
+    if (!Array.from(e.dataTransfer?.types || []).includes('Files')) return;
     e.preventDefault();
     dragDepth += 1;
     globalDropOverlay.classList.add('visible');
   });
-  window.addEventListener('dragover', (e) => e.preventDefault());
+  window.addEventListener('dragover', (e) => {
+    if (!Array.from(e.dataTransfer?.types || []).includes('Files')) return;
+    e.preventDefault();
+  });
   window.addEventListener('dragleave', (e) => {
+    if (dragDepth === 0) return;
     e.preventDefault();
     dragDepth = Math.max(0, dragDepth - 1);
     if (dragDepth === 0) globalDropOverlay.classList.remove('visible');
   });
+  window.addEventListener('dragend', resetGlobalDragOverlay);
   window.addEventListener('drop', (e) => {
     e.preventDefault();
-    dragDepth = 0;
-    globalDropOverlay.classList.remove('visible');
+    resetGlobalDragOverlay();
+    if (offlineRendering) return;
     const files = Array.from(e.dataTransfer?.files || []);
     if (!files.length) return;
+    if (aiRunning) {
+      showToast('Wait for or cancel AI map generation before dropping files');
+      return;
+    }
 
     let matched = 0;
+    const matchedEntries = [];
     for (const file of files) {
       const lower = file.name.toLowerCase();
       const targetMap = lower.includes('original')
         ? 'original'
         : MAP_NAMES.find((m) => lower.includes(m));
       if (targetMap) {
-        loadMapFromFile(targetMap, file);
+        matchedEntries.push([targetMap, file]);
         matched += 1;
       }
     }
-    if (matched === 0) {
-      const singleImage = files.length === 1 && files[0].type.startsWith('image/') ? files[0] : null;
-      if (singleImage) {
-        stageAiSourcePhoto(singleImage, true);
-      } else {
-        showToast('Drop onto a specific slot or include map name in filename');
+    if (matched > 0) {
+      const hasExplicitOriginal = matchedEntries.some(([m]) => m === 'original');
+      if (isDemoSceneActive && !hasExplicitOriginal) {
+        isDemoSceneActive = false;
+        resetTextureToPlaceholder('original');
+      } else if (hasExplicitOriginal) {
+        isDemoSceneActive = false;
       }
+      for (const [targetMap, file] of matchedEntries) {
+        loadMapFromFile(targetMap, file);
+      }
+      return;
+    }
+
+    const singleImage = files.length === 1 && isAllowedRasterMime(files[0].type) ? files[0] : null;
+    if (singleImage) {
+      stageAiSourcePhoto(singleImage, true, true);
+    } else {
+      showToast('Drop onto a specific slot or include map name in filename');
     }
   });
 
@@ -2278,9 +2420,13 @@ function bindControls() {
   const reloadDemoBtn = document.getElementById('reload-demo-btn');
   if (reloadDemoBtn) {
     reloadDemoBtn.addEventListener('click', async () => {
-      if (aiRunning) return;
+      if (aiRunning || offlineRendering) return;
       stopReel();
-      await Promise.all([...MAP_NAMES.map(loadMapFromDefaults), loadMapFromDefaults('original')]);
+      isDemoSceneActive = true;
+      await Promise.all([
+        ...MAP_NAMES.map((m) => loadMapFromDefaults(m, { bustCache: true })),
+        loadMapFromDefaults('original', { bustCache: true }),
+      ]);
       aiAppliedPhotoSeq = 0;
       updateSceneMeta();
       showToast('Loaded built-in demo scene');
@@ -2289,14 +2435,15 @@ function bindControls() {
 
   bindAiGeneratorControls();
 
-  // Manual Export 60 FPS WebM
+  // Manual Export 60 FPS WebM / MP4
   exportBtn.addEventListener('click', () => {
+    if (offlineRendering) return;
     if (mediaRecorder && mediaRecorder.state === 'recording') {
       stopRecording();
       if (reelActive) stopReel();
     } else {
       recFilenamePrefix = 'relighting-studio';
-      startRecording();
+      startRecording(false);
     }
   });
   recPill.addEventListener('click', () => {
@@ -2308,10 +2455,17 @@ function bindControls() {
 }
 
 // -----------------------------------------------------------------------------
-// One-Click 60 FPS Canvas WebM Video Export
+// One-Click 60 FPS Canvas Video Export (WebM with Safari MP4 fallback)
 // -----------------------------------------------------------------------------
-function pickWebmMimeType() {
-  const preferred = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'];
+function pickRecordingMimeType() {
+  const preferred = [
+    'video/webm;codecs=vp9',
+    'video/webm;codecs=vp8',
+    'video/webm',
+    'video/mp4;codecs=avc1.42E01E',
+    'video/mp4;codecs=avc1',
+    'video/mp4',
+  ];
   for (const mime of preferred) {
     if (typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported(mime)) {
       return mime;
@@ -2320,54 +2474,91 @@ function pickWebmMimeType() {
   return '';
 }
 
-function startRecording() {
+function resetRecordingUi() {
+  clearInterval(recTimerHandle);
+  recTimerHandle = null;
+  recPill.classList.add('hidden');
+  document.body.classList.remove('is-recording');
+  toggleHud(hudWasHiddenBeforeRec);
+  exportBtnLabel.textContent = 'Export 60 FPS WebM';
+}
+
+function startRecording(alreadyRenderedFrame = false) {
+  if (offlineRendering) return false;
+  if (mediaRecorder && mediaRecorder.state === 'recording') return false;
   if (typeof exportCanvas.captureStream !== 'function' || typeof MediaRecorder === 'undefined') {
     showToast('MediaRecorder is not supported in this browser');
-    return;
+    return false;
   }
 
-  // Ensure offscreen composite buffer matches current WebGL resolution & prime first frame
+  // Ensure offscreen composite buffer matches current WebGL resolution & prime frame 0 freshly
   if (exportCanvas.width !== canvas.width || exportCanvas.height !== canvas.height) {
     exportCanvas.width = canvas.width;
     exportCanvas.height = canvas.height;
+  }
+  if (!alreadyRenderedFrame) {
+    // Re-draw synchronously so preserveDrawingBuffer:false never captures a cleared black frame 0
+    drawFrame(true);
   }
   exportCtx.drawImage(canvas, 0, 0);
   if (state.showVfxLabels && state.debugMode === 0) {
     exportCtx.drawImage(overlayCanvas, 0, 0);
   }
 
-  const mimeType = pickWebmMimeType();
+  const mimeType = pickRecordingMimeType();
   const stream = exportCanvas.captureStream(60);
-  recordedChunks = [];
+  const chunks = [];
+  let recorder;
 
   try {
     const options = { videoBitsPerSecond: 20_000_000 };
     if (mimeType) options.mimeType = mimeType;
-    mediaRecorder = new MediaRecorder(stream, options);
+    recorder = new MediaRecorder(stream, options);
   } catch (err) {
+    stream.getTracks().forEach((t) => t.stop());
     console.error('MediaRecorder start failed:', err);
-    showToast('Could not start WebM recording');
-    return;
+    showToast('Could not start video recording');
+    return false;
   }
 
-  mediaRecorder.ondataavailable = (e) => {
-    if (e.data && e.data.size > 0) recordedChunks.push(e.data);
+  mediaRecorder = recorder;
+
+  recorder.ondataavailable = (e) => {
+    if (e.data && e.data.size > 0) chunks.push(e.data);
   };
 
-  mediaRecorder.onstop = () => {
-    const blob = new Blob(recordedChunks, { type: mimeType || 'video/webm' });
+  recorder.onerror = (e) => {
+    console.error('MediaRecorder error:', e);
+    stream.getTracks().forEach((t) => t.stop());
+    if (mediaRecorder === recorder) mediaRecorder = null;
+    resetRecordingUi();
+    showToast('Video recording failed');
+  };
+
+  recorder.onstop = () => {
+    stream.getTracks().forEach((t) => t.stop());
+    if (mediaRecorder === recorder) mediaRecorder = null;
+    if (!chunks.length) {
+      updateCanvasLayout();
+      return;
+    }
+    const actualMime = mimeType || recorder.mimeType || chunks[0]?.type || 'video/webm';
+    const isMp4 = actualMime.toLowerCase().includes('mp4');
+    const ext = isMp4 ? 'mp4' : 'webm';
+    const label = isMp4 ? 'MP4' : 'WebM';
+    const blob = new Blob(chunks, { type: actualMime });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
     a.href = url;
-    a.download = `${recFilenamePrefix}-${stamp}.webm`;
+    a.download = `${recFilenamePrefix}-${stamp}.${ext}`;
     document.body.appendChild(a);
     a.click();
     a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 5000);
+    setTimeout(() => URL.revokeObjectURL(url), 60_000);
 
-    stream.getTracks().forEach((t) => t.stop());
-    showToast(`Exported ${(blob.size / (1024 * 1024)).toFixed(2)} MB WebM clip`);
+    updateCanvasLayout();
+    showToast(`Exported ${(blob.size / (1024 * 1024)).toFixed(2)} MB ${label} clip`);
   };
 
   hudWasHiddenBeforeRec = document.body.classList.contains('hud-hidden');
@@ -2382,18 +2573,15 @@ function startRecording() {
   }, 200);
 
   exportBtnLabel.textContent = 'Stop Recording';
-  mediaRecorder.start(250);
+  recorder.start(250);
+  return true;
 }
 
 function stopRecording() {
   if (!mediaRecorder || mediaRecorder.state !== 'recording') return;
-  clearInterval(recTimerHandle);
-  recTimerHandle = null;
-  recPill.classList.add('hidden');
-  document.body.classList.remove('is-recording');
-  toggleHud(hudWasHiddenBeforeRec);
-  exportBtnLabel.textContent = 'Export 60 FPS WebM';
-  mediaRecorder.stop();
+  const activeRecorder = mediaRecorder;
+  resetRecordingUi();
+  activeRecorder.stop();
 }
 
 // -----------------------------------------------------------------------------
@@ -2484,7 +2672,10 @@ function flipRowsInPlace(buf, rowBytes, rows, tmp) {
 async function postRenderJson(url, payload) {
   const res = await fetch(url, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      'X-PBR-Studio': '1',
+    },
     body: JSON.stringify(payload),
   });
   const data = await res.json().catch(() => ({}));
@@ -2494,18 +2685,44 @@ async function postRenderJson(url, payload) {
   return data;
 }
 
+function computeMp4ExportSize() {
+  // Preserve active scene aspect ratio within a 1440px long-edge 1080p budget (even dims for H.264)
+  const aspect = sceneWidth / Math.max(sceneHeight, 1);
+  let w;
+  let h;
+  if (aspect >= 4 / 3) {
+    w = 1440;
+    h = Math.round(w / aspect);
+  } else {
+    h = 1080;
+    w = Math.round(h * aspect);
+  }
+  w = Math.max(16, Math.round(w / 2) * 2);
+  h = Math.max(16, Math.round(h / 2) * 2);
+  return { width: w, height: h };
+}
+
 async function renderReelToMp4() {
   if (offlineRendering) {
     offlineAbort = true; // second click cancels
+    return;
+  }
+  if (aiRunning) {
+    showToast('Wait for or cancel AI map generation before exporting MP4');
     return;
   }
   if (!serverCaps.mp4Export) {
     showToast('Frame-accurate MP4 export runs via local macOS scripts/dev_server.py — use ● WebM in the browser', 4500);
     return;
   }
+  if (!gl || glContextLost || gl.isContextLost()) {
+    showToast('WebGL2 context unavailable');
+    return;
+  }
   if (mediaRecorder && mediaRecorder.state === 'recording') stopRecording();
 
-  const { width, height, fps, bitrate } = RENDER_PRESET;
+  const { width, height } = computeMp4ExportSize();
+  const { fps, bitrate } = RENDER_PRESET;
   const total = Math.round(REEL_DURATION * fps);
   const idleLabel = reelRenderBtn.textContent;
 
@@ -2535,13 +2752,17 @@ async function renderReelToMp4() {
   }
 
   const renderStartMs = performance.now();
+  let pendingSend = Promise.resolve();
   try {
+    const exportName = isDemoSceneActive
+      ? `notmarat-pbr-directors-cut-${Math.round(REEL_DURATION)}s`
+      : `pbr-relighting-cut-${Math.round(REEL_DURATION)}s`;
     await postRenderJson('/__render/start', {
-      width, height, fps, bitrate, total, name: `notmarat-pbr-directors-cut-${Math.round(REEL_DURATION)}s`,
+      width, height, fps, bitrate, total, name: exportName,
     });
-    let pendingSend = Promise.resolve();
     for (let i = 0; i < total; i++) {
       if (offlineAbort) throw new Error('cancelled');
+      if (glContextLost || gl.isContextLost()) throw new Error('WebGL2 context lost during render');
       reelElapsed = i / fps;
       applyReelAtTime(reelElapsed);
       drawFrame(false);
@@ -2552,7 +2773,11 @@ async function renderReelToMp4() {
       // Overlap GPU render of frame i with HTTP/encoder transfer of frame i-1
       await pendingSend;
       const frameIdx = i;
-      pendingSend = fetch('/__render/frame', { method: 'POST', body: pixels }).then(async (res) => {
+      pendingSend = fetch('/__render/frame', {
+        method: 'POST',
+        headers: { 'X-PBR-Studio': '1' },
+        body: pixels,
+      }).then(async (res) => {
         const data = await res.json().catch(() => ({}));
         if (!res.ok) throw new Error(data.error || `frame ${frameIdx}: HTTP ${res.status}`);
       });
@@ -2584,7 +2809,8 @@ async function renderReelToMp4() {
     showToast(`MP4 ready: ${result.path} · ${result.frames} frames @ 60fps · ${(result.bytes / 1048576).toFixed(1)} MB`, 8000);
   } catch (err) {
     console.error('[render] failed', err);
-    fetch('/__render/abort', { method: 'POST' }).catch(() => {});
+    await pendingSend.catch(() => {});
+    fetch('/__render/abort', { method: 'POST', headers: { 'X-PBR-Studio': '1' } }).catch(() => {});
     showToast(`Render stopped: ${err.message}`, 8000);
   } finally {
     if (wakeLock) wakeLock.release().catch(() => {});
@@ -2676,19 +2902,59 @@ function updateAiDownloadButton() {
     : 'Download generated PBR maps as a .zip archive';
 }
 
-async function stageAiSourcePhoto(source, openPanel = false) {
+function setAiControlsLocked(locked) {
+  document.querySelectorAll('#ai-map-chips input[type="checkbox"]').forEach((cb) => {
+    cb.disabled = locked;
+  });
+  const selectAllBtn = document.getElementById('ai-select-all-btn');
+  const useCurrentBtn = document.getElementById('ai-use-current-btn');
+  const photoInput = document.getElementById('ai-photo-input');
+  if (selectAllBtn) selectAllBtn.disabled = locked;
+  if (useCurrentBtn) useCurrentBtn.disabled = locked;
+  if (photoInput) photoInput.disabled = locked;
+}
+
+function sleepAbortable(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException('Aborted', 'AbortError'));
+      return;
+    }
+    const timer = setTimeout(() => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+async function stageAiSourcePhoto(source, openPanel = false, isNewScene = true) {
+  if (aiRunning || offlineRendering) {
+    showToast('Wait for or cancel the active operation before changing photo');
+    return;
+  }
   const thumbEl = document.getElementById('ai-photo-thumb');
   const emptyEl = document.getElementById('ai-photo-empty');
   const infoEl = document.getElementById('ai-photo-info');
   const detailsEl = document.getElementById('ai-gen-details');
 
+  const reqSeq = ++aiStageReqSeq;
   try {
     setAiStatus('Preparing photo…');
     const prepared = await prepareSourcePhoto(source, 2048);
+    if (reqSeq !== aiStageReqSeq || aiRunning) {
+      URL.revokeObjectURL(prepared.previewUrl);
+      return;
+    }
     if (aiSourcePhoto?.previewUrl) {
       URL.revokeObjectURL(aiSourcePhoto.previewUrl);
     }
     aiSourcePhoto = prepared;
+    aiSourceIsNewScene = Boolean(isNewScene);
     aiPhotoSeq += 1;
 
     if (thumbEl) {
@@ -2701,7 +2967,7 @@ async function stageAiSourcePhoto(source, openPanel = false) {
       infoEl.textContent = `${prepared.width}×${prepared.height}${scaled} · ${prepared.name}`;
     }
 
-    // Clear previous chip badges & generated archive when switching to a brand-new photo
+    // Clear previous chip badges & generated archive when switching photo
     for (const m of MAP_NAMES) {
       setAiChipState(m, '');
       delete aiGeneratedBlobs[m];
@@ -2715,6 +2981,7 @@ async function stageAiSourcePhoto(source, openPanel = false) {
       showToast('Photo staged in AI Map Generator — paste Gemini key & click Generate', 3200);
     }
   } catch (err) {
+    if (reqSeq !== aiStageReqSeq) return;
     console.error('Failed to prepare source photo:', err);
     setAiStatus(err.message || 'Could not load image', 'error');
     showToast(err.message || 'Could not load image');
@@ -2722,6 +2989,7 @@ async function stageAiSourcePhoto(source, openPanel = false) {
 }
 
 async function runAiMapGeneration() {
+  if (offlineRendering) return;
   if (aiRunning) {
     aiAbortController?.abort();
     return;
@@ -2740,7 +3008,9 @@ async function runAiMapGeneration() {
 
   const keyInput = document.getElementById('ai-api-key');
   const apiKey = (keyInput?.value || '').trim();
-  const useLocalProxy = serverCaps.generateProxy && (!apiKey && serverCaps.hasEnvKey);
+  // Route through local dev_server.py proxy ONLY when using .env fallback (empty key);
+  // pasted BYOK keys go directly over HTTPS to generativelanguage.googleapis.com.
+  const useLocalProxy = serverCaps.generateProxy && !apiKey && serverCaps.hasEnvKey;
 
   if (!apiKey && !useLocalProxy) {
     setAiStatus('Paste your Gemini API key (field is empty by default).', 'error');
@@ -2749,6 +3019,10 @@ async function runAiMapGeneration() {
     return;
   }
 
+  // Snapshot source photo & scene mode so async loop is immune to external mutations
+  const source = aiSourcePhoto;
+  const sourceSeq = aiPhotoSeq;
+  const sourceIsNewScene = aiSourceIsNewScene;
   const model = getSelectedAiModel();
 
   const progressWrap = document.getElementById('ai-progress-wrap');
@@ -2757,6 +3031,8 @@ async function runAiMapGeneration() {
   stopReel();
   aiRunning = true;
   aiAbortController = new AbortController();
+  const { signal } = aiAbortController;
+  setAiControlsLocked(true);
   updateAiGenerateButtonLabel();
   if (progressWrap) progressWrap.classList.remove('hidden');
   if (progressFill) progressFill.style.width = '0%';
@@ -2765,8 +3041,9 @@ async function runAiMapGeneration() {
 
   // Defer switching the live WebGL scene until the first API call succeeds,
   // so an invalid key or network error never blanks the current scene.
-  let pendingNewSceneReset = aiAppliedPhotoSeq !== aiPhotoSeq && selectedMaps.length >= 4;
+  let pendingNewSceneReset = sourceIsNewScene && aiAppliedPhotoSeq !== sourceSeq;
   let completed = 0;
+  const completedSet = new Set();
   const failures = [];
 
   try {
@@ -2776,67 +3053,114 @@ async function runAiMapGeneration() {
       setAiChipState(mapName, 'is-running');
       setAiStatus(`Generating ${i + 1}/${selectedMaps.length}: ${spec.label} (${model})…`);
 
-      try {
-        const raw = await requestMapFromGemini({
-          apiKey,
-          model,
-          mapName,
-          imageBase64: aiSourcePhoto.base64,
-          mimeType: aiSourcePhoto.mimeType,
-          signal: aiAbortController.signal,
-          useLocalProxy: serverCaps.generateProxy,
-        });
+      let attempt = 0;
+      while (true) {
+        try {
+          const raw = await requestMapFromGemini({
+            apiKey,
+            model,
+            mapName,
+            imageBase64: source.base64,
+            mimeType: source.mimeType,
+            signal,
+            useLocalProxy,
+          });
 
-        const processed = await postProcessGeneratedMap({
-          base64: raw.base64,
-          mimeType: raw.mimeType,
-          targetWidth: aiSourcePhoto.width,
-          targetHeight: aiSourcePhoto.height,
-          grayscale: spec.grayscale,
-        });
+          const processed = await postProcessGeneratedMap({
+            base64: raw.base64,
+            mimeType: raw.mimeType,
+            targetWidth: source.width,
+            targetHeight: source.height,
+            grayscale: spec.grayscale,
+            mapName,
+          });
 
-        if (pendingNewSceneReset) {
-          for (const m of MAP_NAMES) resetTextureToPlaceholder(m);
-          uploadTextureImage('original', aiSourcePhoto.image);
-          aiGeneratedBlobs.original = aiSourcePhoto.blob;
-          if (mapName !== 'albedo') {
-            uploadTextureImage('albedo', aiSourcePhoto.image);
-            updateDropzoneThumb('albedo', aiSourcePhoto.previewUrl);
+          if (signal.aborted) {
+            URL.revokeObjectURL(processed.objectUrl);
+            throw new DOMException('Aborted', 'AbortError');
           }
-          pendingNewSceneReset = false;
-        } else if (!aiGeneratedBlobs.original) {
-          uploadTextureImage('original', aiSourcePhoto.image);
-          aiGeneratedBlobs.original = aiSourcePhoto.blob;
-        }
 
-        if (activeObjectUrls[mapName]) {
-          URL.revokeObjectURL(activeObjectUrls[mapName]);
-        }
-        activeObjectUrls[mapName] = processed.objectUrl;
-        uploadTextureImage(mapName, processed.image);
-        updateDropzoneThumb(mapName, processed.objectUrl);
-        aiGeneratedBlobs[mapName] = processed.blob;
-        aiAppliedPhotoSeq = aiPhotoSeq;
+          if (pendingNewSceneReset) {
+            isDemoSceneActive = false;
+            for (const m of MAP_NAMES) resetTextureToPlaceholder(m);
+            uploadTextureImage('original', source.image);
+            aiGeneratedBlobs.original = source.blob;
+            if (mapName !== 'albedo') {
+              const seedAlbedoUrl = URL.createObjectURL(source.blob);
+              if (activeObjectUrls.albedo) URL.revokeObjectURL(activeObjectUrls.albedo);
+              activeObjectUrls.albedo = seedAlbedoUrl;
+              uploadTextureImage('albedo', source.image);
+              updateDropzoneThumb('albedo', seedAlbedoUrl);
+            }
+            pendingNewSceneReset = false;
+          } else if (!aiGeneratedBlobs.original) {
+            uploadTextureImage('original', source.image);
+            aiGeneratedBlobs.original = source.blob;
+          }
 
-        completed += 1;
-        setAiChipState(mapName, 'is-done');
-        updateAiDownloadButton();
-      } catch (err) {
-        if (err?.name === 'AbortError') {
-          setAiChipState(mapName, '');
-          setAiStatus(`Cancelled after ${completed}/${selectedMaps.length} map(s).`);
-          showToast('AI map generation cancelled');
-          return;
-        }
-        console.error(`[ai-gen:${mapName}]`, err);
-        setAiChipState(mapName, 'is-error');
-        failures.push({ mapName, reason: err.message || 'Unknown error' });
+          if (activeObjectUrls[mapName]) {
+            URL.revokeObjectURL(activeObjectUrls[mapName]);
+          }
+          activeObjectUrls[mapName] = processed.objectUrl;
+          uploadTextureImage(mapName, processed.image);
+          updateDropzoneThumb(mapName, processed.objectUrl);
+          aiGeneratedBlobs[mapName] = processed.blob;
+          aiAppliedPhotoSeq = sourceSeq;
 
-        // Stop immediately on auth / bad model errors rather than repeating 6 more times
-        if (/HTTP (400|401|403|404)|Invalid Gemini API key|not found/i.test(err.message || '')) {
-          setAiStatus(err.message, 'error');
-          showToast(err.message, 4500);
-          return;
+          completed += 1;
+          completedSet.add(mapName);
+          setAiChipState(mapName, 'is-done');
+          updateAiDownloadButton();
+          break;
+        } catch (err) {
+          if (err?.name === 'AbortError' || signal.aborted) {
+            setAiChipState(mapName, '');
+            if (completed > 0) {
+              document.querySelectorAll('#ai-map-chips input[type="checkbox"]').forEach((cb) => {
+                if (completedSet.has(cb.value)) cb.checked = false;
+              });
+            }
+            setAiStatus(`Cancelled after ${completed}/${selectedMaps.length} map(s). Remaining maps stay checked.`);
+            showToast('AI map generation cancelled');
+            return;
+          }
+
+          // Retry once with short backoff on HTTP 429 rate limit
+          if (err?.status === 429 && attempt === 0) {
+            attempt += 1;
+            setAiStatus(`Rate limited (HTTP 429) on ${spec.label} — retrying in 4s…`);
+            try {
+              await sleepAbortable(4000, signal);
+              continue;
+            } catch {
+              setAiChipState(mapName, '');
+              if (completed > 0) {
+                document.querySelectorAll('#ai-map-chips input[type="checkbox"]').forEach((cb) => {
+                  if (completedSet.has(cb.value)) cb.checked = false;
+                });
+              }
+              setAiStatus(`Cancelled after ${completed}/${selectedMaps.length} map(s).`);
+              showToast('AI map generation cancelled');
+              return;
+            }
+          }
+
+          console.error(`[ai-gen:${mapName}]`, err);
+          setAiChipState(mapName, 'is-error');
+          failures.push({ mapName, reason: err.message || 'Unknown error' });
+
+          // Stop immediately on auth / bad model / persistent rate-limit errors
+          if (err?.status === 400 || err?.status === 401 || err?.status === 403 || err?.status === 404 || err?.status === 429) {
+            if (completed > 0) {
+              document.querySelectorAll('#ai-map-chips input[type="checkbox"]').forEach((cb) => {
+                if (completedSet.has(cb.value)) cb.checked = false;
+              });
+            }
+            setAiStatus(err.message, 'error');
+            showToast(err.message, 4500);
+            return;
+          }
+          break;
         }
       }
 
@@ -2847,7 +3171,7 @@ async function runAiMapGeneration() {
 
     if (failures.length === 0) {
       setAiStatus(
-        `Done — ${completed}/${selectedMaps.length} maps loaded into WebGL2 (${aiSourcePhoto.width}×${aiSourcePhoto.height}).`,
+        `Done — ${completed}/${selectedMaps.length} maps loaded into WebGL2 (${source.width}×${source.height}).`,
         'ok'
       );
       showToast(`Generated ${completed} PBR map${completed === 1 ? '' : 's'}!`, 3000);
@@ -2869,6 +3193,7 @@ async function runAiMapGeneration() {
   } finally {
     aiRunning = false;
     aiAbortController = null;
+    setAiControlsLocked(false);
     updateAiGenerateButtonLabel();
     updateAiDownloadButton();
   }
@@ -2901,7 +3226,7 @@ async function downloadGeneratedMapsZip() {
   document.body.appendChild(a);
   a.click();
   a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 5000);
+  setTimeout(() => URL.revokeObjectURL(url), 60_000);
   showToast(`Downloaded ${a.download} (${entries.length} files)`);
 }
 
@@ -2953,8 +3278,15 @@ function bindAiGeneratorControls() {
   photoInput?.addEventListener('change', () => {
     const file = photoInput.files?.[0];
     if (file) {
-      stageAiSourcePhoto(file, false);
+      stageAiSourcePhoto(file, false, true);
       photoInput.value = '';
+    }
+  });
+
+  photoDrop.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      photoInput?.click();
     }
   });
 
@@ -2968,12 +3300,12 @@ function bindAiGeneratorControls() {
     e.preventDefault();
     e.stopPropagation();
     photoDrop.classList.remove('dragover');
-    globalDropOverlay.classList.remove('visible');
+    resetGlobalDragOverlay();
     const file = e.dataTransfer?.files?.[0];
-    if (file && file.type.startsWith('image/')) {
-      stageAiSourcePhoto(file, false);
+    if (file && isAllowedRasterMime(file.type)) {
+      stageAiSourcePhoto(file, false, true);
     } else if (file) {
-      showToast('Drop an image file (JPG, PNG, WebP)');
+      showToast('Drop a raster image file (PNG, JPG, WebP, AVIF)');
     }
   });
 
@@ -2983,7 +3315,7 @@ function bindAiGeneratorControls() {
       showToast('No scene image loaded yet');
       return;
     }
-    stageAiSourcePhoto(currentImg, false);
+    stageAiSourcePhoto(currentImg, false, false);
   });
 
   document.querySelectorAll('#ai-map-chips input[type="checkbox"]').forEach((cb) => {
@@ -3206,6 +3538,9 @@ async function init() {
 
   bindControls();
   syncAllUiFromState();
+  if (window.innerWidth <= 768) {
+    toggleHud(true);
+  }
   updateCanvasLayout();
 
   requestAnimationFrame(render);

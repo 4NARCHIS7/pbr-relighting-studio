@@ -3,6 +3,11 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="referrer" content="no-referrer" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self'; connect-src 'self' https://generativelanguage.googleapis.com; img-src 'self' blob: data:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'self'"
+    />
     <title>2.5D PBR Dynamic Relighting Studio v2</title>
     <link rel="stylesheet" href="./src/style.css" />
   </head>
@@ -289,17 +294,17 @@
               <h2>View Mode</h2>
               <span class="kbd-hint">1–9, 0</span>
             </div>
-            <div id="debug-modes" class="mode-grid" role="radiogroup" aria-label="Debug View">
-              <button type="button" class="mode-btn active" data-mode="0">Final</button>
-              <button type="button" class="mode-btn" data-mode="1">Albedo</button>
-              <button type="button" class="mode-btn" data-mode="2">Normal</button>
-              <button type="button" class="mode-btn" data-mode="3">Depth</button>
-              <button type="button" class="mode-btn" data-mode="4">Metallic</button>
-              <button type="button" class="mode-btn" data-mode="5">Rough</button>
-              <button type="button" class="mode-btn" data-mode="6">Transm.</button>
-              <button type="button" class="mode-btn" data-mode="7">Emission</button>
-              <button type="button" class="mode-btn" data-mode="9">AO</button>
-              <button type="button" class="mode-btn mode-btn-wide" data-mode="8">Shadows + Caustics</button>
+            <div id="debug-modes" class="mode-grid" role="group" aria-label="Debug View">
+              <button type="button" class="mode-btn active" data-mode="0" aria-pressed="true">Final</button>
+              <button type="button" class="mode-btn" data-mode="1" aria-pressed="false">Albedo</button>
+              <button type="button" class="mode-btn" data-mode="2" aria-pressed="false">Normal</button>
+              <button type="button" class="mode-btn" data-mode="3" aria-pressed="false">Depth</button>
+              <button type="button" class="mode-btn" data-mode="4" aria-pressed="false">Metallic</button>
+              <button type="button" class="mode-btn" data-mode="5" aria-pressed="false">Rough</button>
+              <button type="button" class="mode-btn" data-mode="6" aria-pressed="false">Transm.</button>
+              <button type="button" class="mode-btn" data-mode="7" aria-pressed="false">Emission</button>
+              <button type="button" class="mode-btn" data-mode="9" aria-pressed="false">AO</button>
+              <button type="button" class="mode-btn mode-btn-wide" data-mode="8" aria-pressed="false">Shadows + Caustics</button>
             </div>
           </section>
 
@@ -307,12 +312,12 @@
           <section class="section">
             <div class="section-head">
               <h2>3D Key Light</h2>
-              <div class="swatches" aria-label="Light Color Presets">
-                <button type="button" class="swatch active" data-color="#ffe6c8" style="--sw:#ffe6c8" title="Warm Tungsten"></button>
-                <button type="button" class="swatch" data-color="#ffbe73" style="--sw:#ffbe73" title="Golden Hour Sun"></button>
-                <button type="button" class="swatch" data-color="#f2f6ff" style="--sw:#f2f6ff" title="Overcast Daylight"></button>
-                <button type="button" class="swatch" data-color="#87b5ff" style="--sw:#87b5ff" title="Blue Hour Twilight"></button>
-                <button type="button" class="swatch" data-color="#ff8ab5" style="--sw:#ff8ab5" title="Warm Gel"></button>
+              <div class="swatches" role="group" aria-label="Light Color Presets">
+                <button type="button" class="swatch active" data-color="#ffe6c8" style="--sw:#ffe6c8" title="Warm Tungsten" aria-label="Warm Tungsten" aria-pressed="true"></button>
+                <button type="button" class="swatch" data-color="#ffbe73" style="--sw:#ffbe73" title="Golden Hour Sun" aria-label="Golden Hour Sun" aria-pressed="false"></button>
+                <button type="button" class="swatch" data-color="#f2f6ff" style="--sw:#f2f6ff" title="Overcast Daylight" aria-label="Overcast Daylight" aria-pressed="false"></button>
+                <button type="button" class="swatch" data-color="#87b5ff" style="--sw:#87b5ff" title="Blue Hour Twilight" aria-label="Blue Hour Twilight" aria-pressed="false"></button>
+                <button type="button" class="swatch" data-color="#ff8ab5" style="--sw:#ff8ab5" title="Warm Gel" aria-label="Warm Gel" aria-pressed="false"></button>
               </div>
             </div>
 
