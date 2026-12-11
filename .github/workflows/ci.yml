@@ -53,13 +53,7 @@ jobs:
             ]);
             fs.writeFileSync("/tmp/test_store.zip", Buffer.from(await blob.arrayBuffer()));
           '
-          python -c '
-            import zipfile
-            with zipfile.ZipFile("/tmp/test_store.zip") as zf:
-                assert zf.testzip() is None
-                assert zf.read("hello.txt") == b"pbr-studio-test"
-            print("ZIP verified OK")
-          '
+          python -c 'import zipfile; zf = zipfile.ZipFile("/tmp/test_store.zip"); assert zf.testzip() is None; assert zf.read("hello.txt") == b"pbr-studio-test"; print("ZIP verified OK")'
 
       - name: Verify demo map assets & shader files
         run: |
