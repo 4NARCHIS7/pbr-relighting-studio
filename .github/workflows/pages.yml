@@ -23,10 +23,12 @@ jobs:
 
       - name: Assemble static site
         run: |
-          mkdir -p _site/maps
-          cp index.html _site/
+          mkdir -p _site/maps _site/media
+          cp index.html demo.html _site/
           cp -r src _site/
           cp -r public/maps/. _site/maps/
+          cp docs/media/notmarat-poster.jpg _site/media/
+          curl -fsSL "https://github.com/4NARCHIS7/pbr-relighting-studio/releases/download/v0.1.0/notmarat-web.mp4" -o _site/media/notmarat-web.mp4 || echo "Web preview MP4 not yet attached to v0.1.0 release"
           touch _site/.nojekyll
 
       - name: Upload Pages artifact

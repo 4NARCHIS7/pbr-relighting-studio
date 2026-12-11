@@ -37,8 +37,9 @@ jobs:
           node --check src/main.js
           node --check src/pbr-generator.js
           node --input-type=module -e '
-            import { buildStoreZip, extractInlineImageFromGeminiResponse, PBR_MAP_SPECS } from "./src/pbr-generator.js";
+            import { NANO_BANANA_MODEL, buildStoreZip, extractInlineImageFromGeminiResponse, PBR_MAP_SPECS } from "./src/pbr-generator.js";
             import fs from "node:fs";
+            if (NANO_BANANA_MODEL !== "gemini-nano-banana-3") throw new Error("Expected gemini-nano-banana-3");
             if (Object.keys(PBR_MAP_SPECS).length !== 7) throw new Error("Expected 7 PBR map specs");
             const img = extractInlineImageFromGeminiResponse({
               candidates: [{ content: { parts: [{ inlineData: { mimeType: "image/png", data: "AAAA" } }] } }]
@@ -55,11 +56,17 @@ jobs:
           '
           python -c 'import zipfile; zf = zipfile.ZipFile("/tmp/test_store.zip"); assert zf.testzip() is None; assert zf.read("hello.txt") == b"pbr-studio-test"; print("ZIP verified OK")'
 
-      - name: Verify demo map assets & shader files
+      - name: Verify demo map assets, media previews & shader files
         run: |
           for f in albedo.png normal.png depth.png metallic.png roughness.png transmission.png emission.png original.jpeg; do
             test -s "public/maps/$f"
           done
+          for f in original.jpg albedo.jpg normal.jpg depth.jpg metallic.jpg roughness.jpg transmission.jpg emission.jpg; do
+            test -s "docs/media/maps/$f"
+          done
+          test -s docs/media/notmarat-preview.gif
+          test -s docs/media/notmarat-poster.jpg
+          test -s demo.html
           for s in relight.vert relight.frag volumetric.frag bloom.frag composite.frag; do
             test -s "src/shaders/$s"
           done

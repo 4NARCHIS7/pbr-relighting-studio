@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>2.5D PBR Relighting Studio — Final Video Demo (@notmarat)</title>
+    <style>
+      :root {
+        --bg: #07080b;
+        --panel: rgba(18, 20, 26, 0.88);
+        --border: rgba(255, 255, 255, 0.1);
+        --text: #eef0f4;
+        --muted: #8b91a0;
+        --accent: #f3c68f;
+      }
+      * { box-sizing: border-box; margin: 0; padding: 0; }
+      body {
+        min-height: 100vh;
+        background: var(--bg);
+        color: var(--text);
+        font-family: -apple-system, BlinkMacSystemFont, "Inter", "SF Pro Text", sans-serif;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        padding: 24px 16px;
+        gap: 16px;
+      }
+      .wrap {
+        width: min(960px, 100%);
+        display: flex;
+        flex-direction: column;
+        gap: 14px;
+      }
+      header {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 10px;
+      }
+      h1 {
+        font-size: 16px;
+        font-weight: 600;
+        letter-spacing: -0.01em;
+      }
+      .sub {
+        font-size: 12px;
+        color: var(--muted);
+        margin-top: 2px;
+      }
+      .actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+      }
+      .btn {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 7px 12px;
+        border-radius: 8px;
+        border: 1px solid var(--border);
+        background: var(--panel);
+        color: var(--text);
+        text-decoration: none;
+        font-size: 12px;
+        font-weight: 500;
+        transition: border-color 0.15s ease, background 0.15s ease;
+      }
+      .btn:hover {
+        border-color: rgba(243, 198, 143, 0.55);
+        background: rgba(243, 198, 143, 0.12);
+      }
+      .btn-primary {
+        border-color: rgba(243, 198, 143, 0.48);
+        background: rgba(243, 198, 143, 0.16);
+        color: #fff4e4;
+      }
+      video {
+        width: 100%;
+        aspect-ratio: 4 / 3;
+        border-radius: 12px;
+        border: 1px solid var(--border);
+        background: #000;
+        box-shadow: 0 24px 72px rgba(0, 0, 0, 0.72);
+      }
+      footer {
+        display: flex;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 8px;
+        font-size: 11.5px;
+        color: var(--muted);
+      }
+      footer a {
+        color: var(--accent);
+        text-decoration: none;
+      }
+      footer a:hover {
+        text-decoration: underline;
+      }
+    </style>
+  </head>
+  <body>
+    <main class="wrap">
+      <header>
+        <div>
+          <h1>2.5D PBR Relighting Studio — Final Video Cut</h1>
+          <p class="sub">1 image → Nano Banana 3 (7 pixel-locked PBR maps) → real-time WebGL2 HDR relighting · 28.6s @ 60 FPS</p>
+        </div>
+        <div class="actions">
+          <a class="btn btn-primary" href="./">Open Interactive Studio</a>
+          <a class="btn" href="https://github.com/4NARCHIS7/pbr-relighting-studio/releases/download/v0.1.0/notmarat.mp4">⬇ Full 1080p Master (81 MB)</a>
+          <a class="btn" href="https://github.com/4NARCHIS7/pbr-relighting-studio">GitHub ↗</a>
+        </div>
+      </header>
+
+      <video
+        controls
+        autoplay
+        loop
+        muted
+        playsinline
+        poster="./media/notmarat-poster.jpg"
+        preload="metadata"
+      >
+        <source src="./media/notmarat-web.mp4" type="video/mp4" />
+        <source src="https://github.com/4NARCHIS7/pbr-relighting-studio/releases/download/v0.1.0/notmarat-web.mp4" type="video/mp4" />
+      </video>
+
+      <footer>
+        <span>Nano Banana 3 generates the 7 maps once; every frame of light, shadows, caustics &amp; bloom is WebGL2 math.</span>
+        <a href="https://x.com/notmarat" target="_blank" rel="noopener noreferrer">@notmarat ↗</a>
+      </footer>
+    </main>
+  </body>
+</html>
