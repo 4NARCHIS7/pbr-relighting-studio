@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check Python syntax & procedural map generator
+        run: |
+          python -m py_compile scripts/dev_server.py scripts/generate_maps.py scripts/generate_procedural_maps.py
+          python scripts/generate_procedural_maps.py --output /tmp/test_maps --width 128 --height 96
+          test -f /tmp/test_maps/albedo.png
+          test -f /tmp/test_maps/normal.png
+          test -f /tmp/test_maps/depth.png
+          test -f /tmp/test_maps/metallic.png
+          test -f /tmp/test_maps/roughness.png
+
+      - name: Setup Node (JS syntax & ZIP module test)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Check JS modules & test zero-dep ZIP builder
+        run: |
+          node --check src/main.js
+          node --check src/pbr-generator.js
+          node --input-type=module -e '
+            import { buildStoreZip, extractInlineImageFromGeminiResponse, PBR_MAP_SPECS } from "./src/pbr-generator.js";
+            import fs from "node:fs";
+            if (Object.keys(PBR_MAP_SPECS).length !== 7) throw new Error("Expected 7 PBR map specs");
+            const img = extractInlineImageFromGeminiResponse({
+              candidates: [{ content: { parts: [{ inlineData: { mimeType: "image/png", data: "AAAA" } }] } }]
+            });
+            if (img.base64 !== "AAAA") throw new Error("Failed camelCase parse");
+            const img2 = extractInlineImageFromGeminiResponse({
+              candidates: [{ content: { parts: [{ inline_data: { mime_type: "image/png", data: "BBBB" } }] } }]
+            });
+            if (img2.base64 !== "BBBB") throw new Error("Failed snake_case parse");
+            const blob = buildStoreZip([
+              { name: "hello.txt", bytes: new TextEncoder().encode("pbr-studio-test") }
+            ]);
+            fs.writeFileSync("/tmp/test_store.zip", Buffer.from(await blob.arrayBuffer()));
+          '
+          python -c '
+            import zipfile
+            with zipfile.ZipFile("/tmp/test_store.zip") as zf:
+                assert zf.testzip() is None
+                assert zf.read("hello.txt") == b"pbr-studio-test"
+            print("ZIP verified OK")
+          '
+
+      - name: Verify demo map assets & shader files
+        run: |
+          for f in albedo.png normal.png depth.png metallic.png roughness.png transmission.png emission.png original.jpeg; do
+            test -s "public/maps/$f"
+          done
+          for s in relight.vert relight.frag volumetric.frag bloom.frag composite.frag; do
+            test -s "src/shaders/$s"
+          done
