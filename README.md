@@ -18,13 +18,13 @@ Real-time **WebGL2 multi-pass HDR relighting studio** that turns a single 2D ima
 - **⬇ Download full 1440×1080 @ 60 FPS H.264 master (`notmarat.mp4`, 81 MB):** [Release v0.1.0](https://github.com/4NARCHIS7/pbr-relighting-studio/releases/download/v0.1.0/notmarat.mp4)
 - **🌐 Try the interactive WebGL2 studio live:** [https://4narchis7.github.io/pbr-relighting-studio/](https://4narchis7.github.io/pbr-relighting-studio/)
 
-Demo scene created by [@notmarat](https://x.com/notmarat) (both the source still-life image and all 7 PBR maps were generated with Nano Banana 3).
+Demo scene created by [@notmarat](https://x.com/notmarat). Both the Parisian still-life image (`original.jpeg`) and its 7 PBR maps were generated with Nano Banana 3, with manual look-dev polish applied to the built-in showcase assets for the final video cut.
 
 ---
 
 ## 7 Pixel-Aligned PBR Maps (Nano Banana 3)
 
-Only **Nano Banana 3 (`gemini-nano-banana-3`)** consistently holds pixel-for-pixel silhouette and perspective lock across 7 independent texture passes. Click any map below to inspect the full `2336 × 1752` lossless source in [`public/maps/`](public/maps/):
+Only **Nano Banana 3 (`gemini-nano-banana-3`)** consistently holds pixel-for-pixel silhouette and perspective lock across 7 independent texture passes. Click any map below to inspect the full `2336 × 1752` lossless map in [`public/maps/`](public/maps/):
 
 | Original Image | 1. Albedo (Delighted Color) | 2. Normal (Camera-Space RGB) | 3. Depth (Z-Heightfield) |
 | :---: | :---: | :---: | :---: |
@@ -40,7 +40,7 @@ Only **Nano Banana 3 (`gemini-nano-banana-3`)** consistently holds pixel-for-pix
 
 ## What It Does
 
-1. **Multi-Pass WebGL2 HDR Engine (`RGBA16F` with `RGBA8` fallback, zero build step)**
+1. **Multi-Pass WebGL2 HDR Engine (`RGBA16F` with range-encoded `RGBA8` fallback, zero build step)**
    - **Cook-Torrance GGX PBR** over all 7 maps (`albedo`, `normal`, `depth`, `metallic`, `roughness`, `transmission`, `emission`).
    - **Screen-space heightfield raymarched shadows** with colored translucent shadow filtering and optical glass caustics ([`src/shaders/relight.frag`](src/shaders/relight.frag)).
    - **Auto-detected 3D practical light** extracted from `emission.png` + `depth.png` (weighted centroid + color tint).
@@ -48,13 +48,13 @@ Only **Nano Banana 3 (`gemini-nano-banana-3`)** consistently holds pixel-for-pix
 2. **Generate From Your Own Photo (BYOK · Nano Banana 3)**
    - Open **Generate from Photo** at the top of the studio panel, pick or drop any photograph, and paste your own [Google AI Studio](https://aistudio.google.com/apikey) key (empty by default — never hardcoded or sent to any third-party backend).
    - Locked to **`gemini-nano-banana-3`** (Nano Banana 3), because earlier image models drift geometrically across independent passes.
-   - Each of the 7 PBR maps is requested independently from the original photo (never chaining outputs), resized on an offscreen canvas to exact pixel dimensions, normalized to grayscale where required (`depth`, `metallic`, `roughness`), and streamed live into WebGL2 map-by-map.
+   - Browser uploads are capped at `2048px` on the long edge for fast API transfer and smooth GPU memory usage; each of the 7 PBR maps is requested independently from the source photo (never chaining outputs), resized on an offscreen canvas to match the prepared source dimensions, normalized to grayscale where required (`depth`, `metallic`, `roughness`), and streamed live into WebGL2 map-by-map.
    - Click **⬇ ZIP** to save `original.jpg` + your generated PNG maps as a standard `.zip` archive (built client-side with zero external dependencies).
 3. **Interactive Controls & Video Export**
-   - Move cursor for light `X/Y`, scroll or hold `W`/`S` for depth `Z`, `Space` for orbit, `1`–`0` for AOV debug views, `H` to hide HUD.
+   - **Controls:** Move/drag pointer for light `X/Y`; scroll or hold `W`/`S` or `ArrowUp`/`ArrowDown` (hold `Shift` for 2× speed) for depth `Z`; `Space` toggles orbit; `1` = Final view, `2`–`0` = AOV debug views; `H` toggles HUD; `R` stops active recording.
    - **▶ 28.6s Cut:** scripted cinema showcase sweep + 7-map breakdown wipe + Blue Hour lamp finale.
-   - **● WebM:** 60 FPS live `MediaRecorder` export right in the browser.
-   - **⬇ MP4 (local macOS):** frame-accurate 1440×1080 @ 60.000 FPS H.264 export via `scripts/dev_server.py` + `scripts/encode_mp4.swift` (native `AVAssetWriter` / VideoToolbox, zero dropped frames, no `ffmpeg` required).
+   - **● WebM:** 60 FPS live `MediaRecorder` export right in the browser (automatically falls back to `.mp4` on Safari).
+   - **⬇ MP4 (local macOS):** frame-accurate 60.000 FPS H.264 export preserving scene aspect ratio via `scripts/dev_server.py` + `scripts/encode_mp4.swift` (native `AVAssetWriter` / VideoToolbox, zero dropped frames, no `ffmpeg` required).
 
 ---
 
@@ -70,23 +70,24 @@ python3 scripts/dev_server.py
 
 Open [http://127.0.0.1:5173](http://127.0.0.1:5173).
 
-> If you prefer Vite: `npm install && npm run dev`. Note that frame-accurate MP4 export (`/__render/*`) and the local `.env` API proxy (`/__api/generate-map`) are served by `scripts/dev_server.py`.
+> If you prefer Vite: `npm install && npm run dev` (or `npm run build` for a bundled `dist/`). Note that frame-accurate MP4 export (`/__render/*`) and the optional local `.env` API proxy (`/__api/generate-map`) are served by `scripts/dev_server.py`.
 
 ### CLI Map Generation (Optional)
 
-Generate all 7 maps from the terminal with `google-genai` (`gemini-nano-banana-3` by default):
+Generate all 7 maps + `original.jpeg` from the terminal with `google-genai` (`gemini-nano-banana-3` by default; auto-applies EXIF orientation):
 
 ```bash
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 cp .env.example .env   # set GEMINI_API_KEY=...
 
+# Note: targeting public/maps overwrites the built-in demo scene maps
 python scripts/generate_maps.py --input photo.jpg --output public/maps
 # Regenerate specific map(s) without touching the rest:
 python scripts/generate_maps.py --input photo.jpg --only normal depth
 ```
 
-Or generate a zero-dependency procedural test scene completely offline:
+Or generate a zero-dependency 7-map procedural test scene completely offline:
 
 ```bash
 python3 scripts/generate_procedural_maps.py --output public/maps
@@ -98,34 +99,35 @@ python3 scripts/generate_procedural_maps.py --output public/maps
 
 ```text
 index.html                         Studio viewport & floating HUD
-demo.html                          Standalone 60 FPS video demo player (GitHub Pages)
+demo.html                          Standalone 60 FPS video demo player
 src/
   main.js                          WebGL2 multi-pass pipeline, controls, 28.6s cut, export
   pbr-generator.js                 BYOK Nano Banana 3 API client, post-processing, ZIP builder
-  style.css                        Dark glassmorphism studio UI
+  style.css                        Dark glassmorphism responsive studio UI
   shaders/
     relight.vert                   Fullscreen pass-through vertex shader
     relight.frag                   7-map GGX PBR, depth raymarched shadows, caustics, practical light
     volumetric.frag                Quarter-res volumetric god-rays
     bloom.frag                     4-level dual-Kawase HDR bloom
     composite.frag                 1-bounce bleed, ACES filmic tonemap, split breakdown wipe
-public/maps/                       Built-in 2336×1752 7-map Nano Banana 3 scene + original image
+public/maps/                       Built-in 2336×1752 7-map demo scene + original image
 docs/media/                        README preview GIF, hero poster & 640px 7-map thumbnails
 scripts/
-  dev_server.py                    Zero-dep HTTP server + local Gemini proxy + MP4 render bridge
+  dev_server.py                    Hardened zero-dep HTTP server + local .env proxy + MP4 bridge
   generate_maps.py                 CLI 7-map generator via google-genai (Nano Banana 3)
-  generate_procedural_maps.py      Offline stdlib analytical PBR map generator
-  encode_mp4.swift                 macOS AVFoundation 60 FPS H.264 encoder
-  polish_pbr_maps.swift            macOS CoreGraphics PBR map post-processing helper
+  generate_procedural_maps.py      Offline stdlib analytical 7-map PBR generator
+  encode_mp4.swift                 macOS AVFoundation 60 FPS H.264 encoder (Swift 6 compatible)
+tests/
+  test_dev_server.py               Offline security, traversal, CSRF, framing & .env tests
 ```
 
 ---
 
-## Privacy & API Key Handling
+## Privacy & Security
 
 - No API key is shipped or hardcoded anywhere in this repository.
-- On GitHub Pages, your key stays in browser memory (optionally `sessionStorage` for the current tab only) and is sent directly to `https://generativelanguage.googleapis.com` via the `x-goog-api-key` header.
-- Locally via `scripts/dev_server.py`, mutating/proxy endpoints enforce loopback `Host`/`Origin` checks and never log API keys.
+- On GitHub Pages, pasted keys go directly over HTTPS to `https://generativelanguage.googleapis.com` via the `x-goog-api-key` header (protected with strict `<meta>` CSP and `no-referrer`). Optional "Remember in tab" uses `sessionStorage` for the current tab only (note: on shared `*.github.io` origins, same-tab `sessionStorage` is scoped to the `<user>.github.io` origin).
+- Locally via `scripts/dev_server.py`, static serving uses an explicit allowlist (blocking `.env`, `.git`, render logs, directory listings, and traversal), and all mutating/proxy endpoints enforce loopback peer IP, exact `Host`/`Origin` port match, `Sec-Fetch-Site`, and the custom `X-PBR-Studio: 1` header.
 
 ---
 

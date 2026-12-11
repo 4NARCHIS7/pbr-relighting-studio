@@ -5,44 +5,65 @@ on:
     branches: ["main"]
   workflow_dispatch:
 
-permissions:
-  contents: read
-  pages: write
-  id-token: write
+permissions: {}
 
 concurrency:
   group: pages
   cancel-in-progress: true
 
+env:
+  WEB_DEMO_RELEASE_TAG: v0.1.0
+  WEB_DEMO_SHA256: 351cc31b1183a6d13f73008e18a8bdb79c781395d4c14bd146723bb01a122a95
+
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Assemble static site
         run: |
-          mkdir -p _site/maps _site/media
+          mkdir -p _site/maps _site/media _site/docs/media
           cp index.html demo.html _site/
           cp -r src _site/
           cp -r public/maps/. _site/maps/
+          cp docs/media/notmarat-poster.jpg _site/docs/media/
           cp docs/media/notmarat-poster.jpg _site/media/
-          curl -fsSL "https://github.com/4NARCHIS7/pbr-relighting-studio/releases/download/v0.1.0/notmarat-web.mp4" -o _site/media/notmarat-web.mp4 || echo "Web preview MP4 not yet attached to v0.1.0 release"
           touch _site/.nojekyll
 
+          tmp_mp4="$(mktemp)"
+          trap 'rm -f "$tmp_mp4"' EXIT
+          url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/${WEB_DEMO_RELEASE_TAG}/notmarat-web.mp4"
+          if curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 60 --max-filesize 52428800 "$url" -o "$tmp_mp4"; then
+            echo "${WEB_DEMO_SHA256}  ${tmp_mp4}" | sha256sum -c -
+            mv "$tmp_mp4" _site/media/notmarat-web.mp4
+          else
+            echo "Web preview MP4 unavailable at $url; demo.html will fall back to release URL"
+          fi
+
       - name: Upload Pages artifact
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           path: _site
+          include-hidden-files: true
 
   deploy:
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     needs: build
+    permissions:
+      pages: write
+      id-token: write
     steps:
       - name: Deploy to GitHub Pages
         id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
