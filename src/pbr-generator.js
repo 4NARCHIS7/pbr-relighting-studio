@@ -1,8 +1,10 @@
 // =============================================================================
-// BYOK AI PBR Map Generator (Nano Banana / Google Gemini Image REST API)
+// BYOK AI PBR Map Generator (Nano Banana 3 / Google Gemini Image REST API)
 //   - Generates up to 7 pixel-aligned PBR maps from any single photo directly
 //     in the browser (or via local scripts/dev_server.py proxy when running
 //     locally).
+//   - Locked to Nano Banana 3 (`gemini-nano-banana-3`), the only model that
+//     preserves pixel-for-pixel geometry across all 7 PBR passes.
 //   - API key is NEVER hardcoded and NEVER sent anywhere except Google's
 //     generativelanguage.googleapis.com (or the user's own local dev server).
 //   - Each map is generated independently from the original source photo
@@ -10,12 +12,7 @@
 //     exact source pixel dimensions and normalized to grayscale where required.
 // =============================================================================
 
-export const DEFAULT_AI_MODELS = [
-  { id: 'gemini-2.5-flash-image', label: 'Nano Banana (2.5 Flash Image)' },
-  { id: 'gemini-3.1-flash-image-preview', label: 'Nano Banana 2 (3.1 Flash Image)' },
-  { id: 'gemini-3-pro-image-preview', label: 'Nano Banana Pro (3 Pro Image)' },
-  { id: 'custom', label: 'Custom model ID…' },
-];
+export const NANO_BANANA_MODEL = 'gemini-nano-banana-3';
 
 export const ALIGNMENT_PREAMBLE =
   'CRITICAL ALIGNMENT REQUIREMENT: Preserve the EXACT camera angle, framing, ' +
@@ -284,7 +281,7 @@ function formatHttpError(status, payload, model) {
     return apiMsg ? `API key or model access denied: ${apiMsg}` : `Access denied (HTTP ${status})`;
   }
   if (status === 404) {
-    return `Model "${model}" not found (HTTP 404) — try another model in the selector`;
+    return `Model "${model}" unavailable for this key (HTTP 404) — verify Nano Banana 3 access in Google AI Studio`;
   }
   if (status === 429) {
     return 'Rate limit or quota exceeded (HTTP 429) — pause briefly and retry remaining maps';
@@ -302,7 +299,7 @@ function formatHttpError(status, payload, model) {
  */
 export async function requestMapFromGemini({
   apiKey,
-  model,
+  model = NANO_BANANA_MODEL,
   mapName,
   imageBase64,
   mimeType,
@@ -312,7 +309,7 @@ export async function requestMapFromGemini({
   const spec = PBR_MAP_SPECS[mapName];
   if (!spec) throw new Error(`Unknown PBR map: ${mapName}`);
 
-  const cleanModel = String(model || '').trim();
+  const cleanModel = String(model || NANO_BANANA_MODEL).trim();
   if (!cleanModel || !/^[A-Za-z0-9._-]+$/.test(cleanModel)) {
     throw new Error('Invalid model ID');
   }

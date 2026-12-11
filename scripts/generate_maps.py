@@ -21,7 +21,6 @@ Usage:
   python scripts/generate_maps.py --input photo.jpg --output public/maps
   python scripts/generate_maps.py --only normal
   python scripts/generate_maps.py --only depth roughness
-  python scripts/generate_maps.py --model gemini-3.1-flash-image-preview
 """
 
 from __future__ import annotations
@@ -40,12 +39,9 @@ from PIL import Image
 # =============================================================================
 # Model Configuration
 # =============================================================================
-# Set your preferred Gemini / Nano Banana image generation model ID here.
-# Examples:
-#   - "gemini-2.5-flash-image"          (Nano Banana / Gemini 2.5 Flash Image)
-#   - "gemini-3.1-flash-image-preview"  (Nano Banana 2 / Gemini 3.1 Flash Image)
-#   - "gemini-3-pro-image-preview"      (Nano Banana Pro / Gemini 3 Pro Image)
-IMAGE_MODEL = "gemini-2.5-flash-image"
+# Nano Banana 3 (`gemini-nano-banana-3`) is required for pixel-locked 7-map
+# PBR alignment across independent API calls.
+IMAGE_MODEL = "gemini-nano-banana-3"
 
 # =============================================================================
 # Strict Pixel-Alignment Prompts

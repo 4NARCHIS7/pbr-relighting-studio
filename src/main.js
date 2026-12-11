@@ -9,6 +9,7 @@
 // =============================================================================
 
 import {
+  NANO_BANANA_MODEL,
   PBR_MAP_SPECS,
   prepareSourcePhoto,
   requestMapFromGemini,
@@ -2521,13 +2522,7 @@ async function probeLocalServer() {
 }
 
 function getSelectedAiModel() {
-  const select = document.getElementById('ai-model');
-  const customInput = document.getElementById('ai-model-custom');
-  if (!select) return 'gemini-2.5-flash-image';
-  if (select.value === 'custom') {
-    return (customInput?.value || '').trim();
-  }
-  return select.value;
+  return NANO_BANANA_MODEL;
 }
 
 function getSelectedAiMaps() {
@@ -2649,11 +2644,6 @@ async function runAiMapGeneration() {
   }
 
   const model = getSelectedAiModel();
-  if (!model) {
-    setAiStatus('Enter a valid Gemini / Nano Banana model ID.', 'error');
-    document.getElementById('ai-model-custom')?.focus();
-    return;
-  }
 
   const progressWrap = document.getElementById('ai-progress-wrap');
   const progressFill = document.getElementById('ai-progress-fill');
@@ -2816,8 +2806,6 @@ function bindAiGeneratorControls() {
   const keyInput = document.getElementById('ai-api-key');
   const keyToggle = document.getElementById('ai-key-toggle');
   const keyRemember = document.getElementById('ai-key-remember');
-  const modelSelect = document.getElementById('ai-model');
-  const modelCustom = document.getElementById('ai-model-custom');
   const selectAllBtn = document.getElementById('ai-select-all-btn');
   const generateBtn = document.getElementById('ai-generate-btn');
   const downloadBtn = document.getElementById('ai-download-btn');
@@ -2854,12 +2842,6 @@ function bindAiGeneratorControls() {
     const isPassword = keyInput.type === 'password';
     keyInput.type = isPassword ? 'text' : 'password';
     keyToggle.textContent = isPassword ? 'Hide' : 'Show';
-  });
-
-  modelSelect?.addEventListener('change', () => {
-    const isCustom = modelSelect.value === 'custom';
-    modelCustom?.classList.toggle('hidden', !isCustom);
-    if (isCustom) modelCustom?.focus();
   });
 
   photoInput?.addEventListener('change', () => {

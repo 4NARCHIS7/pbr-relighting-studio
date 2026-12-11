@@ -236,7 +236,7 @@ class ViteCompatHandler(http.server.SimpleHTTPRequestHandler):
             )
             return
 
-        model = str(req_data.get("model") or "").strip()
+        model = str(req_data.get("model") or "gemini-nano-banana-3").strip()
         if not MODEL_ID_RE.match(model):
             self._send_json(400, {"ok": False, "error": "Invalid model ID"})
             return
