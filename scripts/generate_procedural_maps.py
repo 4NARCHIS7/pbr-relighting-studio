@@ -4,13 +4,15 @@ Zero-Dependency Procedural PBR Fallback Scene Generator
 
 Analytically raycasts a studio still-life test scene (architectural fluted wall,
 stone plinth tabletop, brushed brass sphere, glossy dark emerald glass cylinder,
-mirror chrome sphere, and matte terracotta chamfered block) into 5 pixel-aligned
-PBR maps in `public/maps/`:
-  - albedo.png     (RGB, delighted base colors)
-  - normal.png     (RGB, camera-space OpenGL normal map)
-  - depth.png      (Grayscale L, closest=white, farthest=dark, sharp silhouettes)
-  - metallic.png   (Grayscale L, metals=bright, non-metals=pure black)
-  - roughness.png  (Grayscale L, glossy=near-black, matte=light gray)
+mirror chrome sphere, and matte terracotta chamfered block) into 7 pixel-aligned
+PBR maps:
+  - albedo.png       (RGB, delighted base colors)
+  - normal.png       (RGB, camera-space OpenGL normal map)
+  - depth.png        (Grayscale L, closest=white, farthest=dark, sharp silhouettes)
+  - metallic.png     (Grayscale L, metals=bright, non-metals=pure black)
+  - roughness.png    (Grayscale L, glossy=near-black, matte=light gray)
+  - transmission.png (RGB, emerald glass translucency on pure black background)
+  - emission.png     (RGB, pure black — no self-luminous emitter in test scene)
 
 Requires only Python 3 standard library (math, struct, zlib, pathlib).
 """
@@ -43,7 +45,7 @@ def write_png(path: Path, width: int, height: int, data: bytearray, color_type: 
         return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", crc)
 
     ihdr = struct.pack(">IIBBBBB", width, height, 8, color_type, 0, 0, 0)
-    idat = zlib.compress(bytes(raw), level=6)
+    idat = zlib.compress(raw, level=6)
     png = (
         b"\x89PNG\r\n\x1a\n"
         + chunk(b"IHDR", ihdr)
@@ -95,6 +97,8 @@ def generate_scene(width: int, height: int, output_dir: Path) -> None:
     depth_buf = bytearray(width * height)
     metallic_buf = bytearray(width * height)
     roughness_buf = bytearray(width * height)
+    transmission_buf = bytearray(width * height * 3)
+    emission_buf = bytearray(width * height * 3)
 
     aspect = width / height
 
@@ -175,6 +179,7 @@ def generate_scene(width: int, height: int, output_dir: Path) -> None:
         for px in range(width):
             u = (px + 0.5) * inv_w
             wx = (u - 0.5) * aspect
+            best_trans = (0.0, 0.0, 0.0)
 
             # =================================================================
             # Layer 0: Architectural Backdrop Wall & Stone Plinth Tabletop
@@ -408,6 +413,10 @@ def generate_scene(width: int, height: int, output_dir: Path) -> None:
                         )
                         best_met = 0.0
                         best_rough = clamp01(0.045 + abs(g_var) * 0.5)
+                        # Optical emerald transmission tint for colored glass shadows & caustics
+                        edge_t = clamp01(cz_side / cyl_r)
+                        t_gain = 0.55 + 0.45 * edge_t
+                        best_trans = (0.18 * t_gain, 0.72 * t_gain, 0.64 * t_gain)
 
             # =================================================================
             # Object 1: Hero Brushed Brass / Gold Sphere (Center-Left Foreground)
@@ -439,6 +448,7 @@ def generate_scene(width: int, height: int, output_dir: Path) -> None:
                         )
                         best_met = 0.96
                         best_rough = clamp01(0.165 + (brush - 0.5) * 0.065)
+                        best_trans = (0.0, 0.0, 0.0)
 
             # =================================================================
             # Object 3: Mirror Chrome Small Sphere (Right Foreground)
@@ -455,6 +465,7 @@ def generate_scene(width: int, height: int, output_dir: Path) -> None:
                         best_alb = (0.91, 0.93, 0.96)
                         best_met = 1.0
                         best_rough = 0.042
+                        best_trans = (0.0, 0.0, 0.0)
 
             # =================================================================
             # Pack outputs into PNG buffers
@@ -475,22 +486,39 @@ def generate_scene(width: int, height: int, output_dir: Path) -> None:
             metallic_buf[idx1] = int(clamp01(best_met) * 255.0 + 0.5)
             roughness_buf[idx1] = int(clamp01(best_rough) * 255.0 + 0.5)
 
+            transmission_buf[idx3] = int(clamp01(best_trans[0]) * 255.0 + 0.5)
+            transmission_buf[idx3 + 1] = int(clamp01(best_trans[1]) * 255.0 + 0.5)
+            transmission_buf[idx3 + 2] = int(clamp01(best_trans[2]) * 255.0 + 0.5)
+
+    # Clear stale original.* files from any prior scene so Breakdown Wipe never mixes scenes
+    for ext in ("jpeg", "jpg", "png", "webp"):
+        (output_dir / f"original.{ext}").unlink(missing_ok=True)
+
     write_png(output_dir / "albedo.png", width, height, albedo_buf, color_type=2)
     write_png(output_dir / "normal.png", width, height, normal_buf, color_type=2)
     write_png(output_dir / "depth.png", width, height, depth_buf, color_type=0)
     write_png(output_dir / "metallic.png", width, height, metallic_buf, color_type=0)
     write_png(output_dir / "roughness.png", width, height, roughness_buf, color_type=0)
+    write_png(output_dir / "transmission.png", width, height, transmission_buf, color_type=2)
+    write_png(output_dir / "emission.png", width, height, emission_buf, color_type=2)
 
     elapsed = time.perf_counter() - t0
-    print(f"Generated 5 procedural PBR maps ({width}x{height}) in {output_dir} ({elapsed:.2f}s)")
+    print(f"Generated 7 procedural PBR maps ({width}x{height}) in {output_dir} ({elapsed:.2f}s)")
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Generate procedural fallback PBR maps.")
-    parser.add_argument("--width", type=int, default=1024)
-    parser.add_argument("--height", type=int, default=768)
-    parser.add_argument("--output", type=Path, default=Path("public/maps"))
+    parser = argparse.ArgumentParser(description="Generate 7 procedural fallback PBR maps.")
+    parser.add_argument("--width", type=int, default=1024, help="Output image width in pixels (16..8192)")
+    parser.add_argument("--height", type=int, default=768, help="Output image height in pixels (16..8192)")
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=Path("public/maps"),
+        help="Output directory for generated PBR PNG maps (default: public/maps)",
+    )
     args = parser.parse_args()
+    if not (16 <= args.width <= 8192) or not (16 <= args.height <= 8192):
+        parser.error("--width and --height must be between 16 and 8192")
     generate_scene(args.width, args.height, args.output)
 
 
