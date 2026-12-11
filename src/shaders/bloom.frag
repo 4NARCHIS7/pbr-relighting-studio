@@ -9,6 +9,8 @@ uniform vec2 uTexelSize;
 uniform int uMode;       // 0 = soft-knee prefilter, 1 = Kawase downsample, 2 = Kawase upsample
 uniform float uThreshold;
 uniform float uSoftKnee;
+uniform float uHdrEncodeScale; // 1.0 for RGBA16F, 0.25 for RGBA8 fallback
+uniform float uHdrDecodeScale; // 1.0 for RGBA16F, 4.0 for RGBA8 fallback
 
 vec3 softPrefilter(vec3 c) {
   float br = max(c.r, max(c.g, c.b));
@@ -29,9 +31,11 @@ void main() {
       texture(uSourceTex, vUv + vec2(-o.x,  o.y)).rgb +
       texture(uSourceTex, vUv + vec2( o.x,  o.y)).rgb
     ) * 0.25;
+    // Decode RGBA8-compressed HDR back into linear range before soft-knee threshold
+    c *= uHdrDecodeScale;
     // Clamp extreme HDR spikes before bloom to keep halation filmic
     c = min(c, vec3(12.0));
-    fragColor = vec4(softPrefilter(c), 1.0);
+    fragColor = vec4(softPrefilter(c) * uHdrEncodeScale, 1.0);
     return;
   }
 

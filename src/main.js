@@ -134,6 +134,15 @@ let gl = null;
 let vao = null;
 let hdrInternalFormat = 0;
 let hdrPixelType = 0;
+let hdrEncodeScale = 1.0;
+let hdrDecodeScale = 1.0;
+let maxTextureSize = 4096;
+let glContextLost = false;
+let cachedShaderSources = null;
+let overlayBlitWidth = 0;
+let overlayBlitHeight = 0;
+
+const NON_COLOR_MAPS = new Set(['normal', 'depth', 'metallic', 'roughness', 'transmission']);
 
 const programs = {};
 const uniforms = {};
@@ -416,30 +425,33 @@ function createFbo(w, h, numAttachments = 1) {
   }
   gl.drawBuffers(drawBufs);
   const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
   if (status !== gl.FRAMEBUFFER_COMPLETE) {
+    for (const tex of texs) gl.deleteTexture(tex);
+    gl.deleteFramebuffer(fbo);
     throw new Error(`Framebuffer incomplete (${w}x${h}): 0x${status.toString(16)}`);
   }
-  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
   return { fbo, textures: texs, tex: texs[0], width: w, height: h };
 }
 
 function destroyFbo(target) {
-  if (!target) return;
+  if (!target || !gl) return;
   for (const tex of target.textures) gl.deleteTexture(tex);
   gl.deleteFramebuffer(target.fbo);
 }
 
-function resizeFramebuffers(w, h) {
-  if (!gl || (fboState.width === w && fboState.height === h)) return;
+function destroyFboBundle(bundle) {
+  if (!bundle) return;
+  destroyFbo(bundle.main);
+  destroyFbo(bundle.bounceHalf);
+  destroyFbo(bundle.bounceQuarter);
+  destroyFbo(bundle.vol);
+  destroyFbo(bundle.volEighth);
+  destroyFbo(bundle.volBlur);
+  for (const b of bundle.bloomDown || []) destroyFbo(b);
+}
 
-  destroyFbo(fboState.main);
-  destroyFbo(fboState.bounceHalf);
-  destroyFbo(fboState.bounceQuarter);
-  destroyFbo(fboState.vol);
-  destroyFbo(fboState.volEighth);
-  destroyFbo(fboState.volBlur);
-  for (const b of fboState.bloomDown) destroyFbo(b);
-
+function allocateFboBundle(w, h) {
   const hw = Math.max(1, w >> 1);
   const hh = Math.max(1, h >> 1);
   const qw = Math.max(1, w >> 2);
@@ -449,22 +461,58 @@ function resizeFramebuffers(w, h) {
   const sw = Math.max(1, w >> 4);
   const sh = Math.max(1, h >> 4);
 
-  fboState = {
-    width: w,
-    height: h,
-    main: createFbo(w, h, 3), // [0]=HDR beauty, [1]=Diffuse/Emission bounce, [2]=Live Shadows+Caustics AOV
-    bounceHalf: createFbo(hw, hh, 1),
-    bounceQuarter: createFbo(qw, qh, 1),
-    vol: createFbo(qw, qh, 1),
-    volEighth: createFbo(ew, eh, 1),
-    volBlur: createFbo(qw, qh, 1),
-    bloomDown: [
-      createFbo(hw, hh, 1),
-      createFbo(qw, qh, 1),
-      createFbo(ew, eh, 1),
-      createFbo(sw, sh, 1),
-    ],
+  const created = [];
+  const track = (fbo) => {
+    created.push(fbo);
+    return fbo;
   };
+  try {
+    return {
+      width: w,
+      height: h,
+      main: track(createFbo(w, h, 3)), // [0]=HDR beauty, [1]=Diffuse/Emission bounce, [2]=Live Shadows+Caustics AOV
+      bounceHalf: track(createFbo(hw, hh, 1)),
+      bounceQuarter: track(createFbo(qw, qh, 1)),
+      vol: track(createFbo(qw, qh, 1)),
+      volEighth: track(createFbo(ew, eh, 1)),
+      volBlur: track(createFbo(qw, qh, 1)),
+      bloomDown: [
+        track(createFbo(hw, hh, 1)),
+        track(createFbo(qw, qh, 1)),
+        track(createFbo(ew, eh, 1)),
+        track(createFbo(sw, sh, 1)),
+      ],
+    };
+  } catch (err) {
+    for (const fbo of created) destroyFbo(fbo);
+    throw err;
+  }
+}
+
+function resizeFramebuffers(w, h) {
+  if (!gl || glContextLost || gl.isContextLost() || w < 1 || h < 1) return;
+  if (fboState.width === w && fboState.height === h && fboState.main) return;
+
+  let nextBundle;
+  try {
+    nextBundle = allocateFboBundle(w, h);
+  } catch (err) {
+    // Fallback cleanly to RGBA8 if 3-attachment RGBA16F MRT fails on this GPU/driver
+    if (hdrInternalFormat === gl.RGBA16F) {
+      console.warn('RGBA16F MRT framebuffer failed; falling back to scaled RGBA8:', err);
+      hdrInternalFormat = gl.RGBA8;
+      hdrPixelType = gl.UNSIGNED_BYTE;
+      hdrEncodeScale = 0.25;
+      hdrDecodeScale = 4.0;
+      nextBundle = allocateFboBundle(w, h);
+    } else {
+      throw err;
+    }
+  }
+
+  const prev = fboState;
+  fboState = nextBundle;
+  destroyFboBundle(prev);
 }
 
 // -----------------------------------------------------------------------------
@@ -594,12 +642,51 @@ function analyzeEmissionLight() {
   }
 }
 
+function clampImageToMaxTextureSize(img) {
+  const w = img.naturalWidth || img.width || 0;
+  const h = img.naturalHeight || img.height || 0;
+  if (!w || !h || (w <= maxTextureSize && h <= maxTextureSize)) {
+    return { source: img, width: w, height: h };
+  }
+  const scale = maxTextureSize / Math.max(w, h);
+  const tw = Math.max(1, Math.floor(w * scale));
+  const th = Math.max(1, Math.floor(h * scale));
+  const c = document.createElement('canvas');
+  c.width = tw;
+  c.height = th;
+  const ctx = c.getContext('2d');
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(img, 0, 0, tw, th);
+  return { source: c, width: tw, height: th, tempCanvas: c };
+}
+
 function uploadTextureImage(mapName, img) {
   loadedImages[mapName] = img;
+  if (!gl || glContextLost || gl.isContextLost()) {
+    if (mapName === 'original') hasOriginalPhoto = true;
+    return;
+  }
   const tex = textures[mapName];
+  if (!tex) return;
+
+  const { source, width, height, tempCanvas } = clampImageToMaxTextureSize(img);
+  const isDataMap = NON_COLOR_MAPS.has(mapName);
+
   gl.bindTexture(gl.TEXTURE_2D, tex);
   gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
+  gl.pixelStorei(
+    gl.UNPACK_COLORSPACE_CONVERSION_WEBGL,
+    isDataMap ? gl.NONE : gl.BROWSER_DEFAULT_WEBGL
+  );
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+  gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.BROWSER_DEFAULT_WEBGL);
+  if (tempCanvas) {
+    tempCanvas.width = 0;
+    tempCanvas.height = 0;
+  }
+
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
@@ -618,8 +705,8 @@ function uploadTextureImage(mapName, img) {
   }
 
   if (mapName === 'albedo') {
-    sceneWidth = img.naturalWidth || img.width || 1024;
-    sceneHeight = img.naturalHeight || img.height || 768;
+    sceneWidth = width || 1024;
+    sceneHeight = height || 768;
     updateCanvasLayout();
   }
 
@@ -1474,6 +1561,8 @@ function runBloomPass(srcTex, dstFbo, mode, threshold = 1.05, softKnee = 0.5, ad
   gl.uniform1i(uniforms.bloom.uMode, mode);
   gl.uniform1f(uniforms.bloom.uThreshold, threshold);
   gl.uniform1f(uniforms.bloom.uSoftKnee, softKnee);
+  gl.uniform1f(uniforms.bloom.uHdrEncodeScale, hdrEncodeScale);
+  gl.uniform1f(uniforms.bloom.uHdrDecodeScale, hdrDecodeScale);
   gl.drawArrays(gl.TRIANGLES, 0, 6);
   if (additive) gl.disable(gl.BLEND);
 }
@@ -1490,6 +1579,7 @@ function viewReferencesLayer(primary, extra, cuts, targetLayer) {
 // Draws one complete frame (all GPU passes + 2D VFX overlay) for the current state.
 // Shared by the live rAF loop and the frame-accurate offline renderer.
 function drawFrame(isRecordingNow = false) {
+  if (!gl || glContextLost || gl.isContextLost() || !fboState.main) return;
   gl.bindVertexArray(vao);
   gl.disable(gl.BLEND);
 
@@ -1592,6 +1682,7 @@ function drawFrame(isRecordingNow = false) {
     gl.uniform1i(uR.uPracShadowSamples, offlineRendering ? 4 : 3);
     gl.uniform1i(uR.uPracShadowSteps, offlineRendering ? 36 : 32);
     gl.uniform1i(uR.uDebugMode, state.debugMode);
+    gl.uniform1f(uR.uHdrEncodeScale, hdrEncodeScale);
     gl.drawArrays(gl.TRIANGLES, 0, 6);
   }
 
@@ -1622,6 +1713,7 @@ function drawFrame(isRecordingNow = false) {
     gl.uniform1f(uV.uLightIntensity, state.lightIntensity);
     gl.uniform1f(uV.uDepthScale, state.depthScale);
     gl.uniform1f(uV.uVolumetricStrength, state.volumetricStrength);
+    gl.uniform1f(uV.uHdrEncodeScale, hdrEncodeScale);
     gl.drawArrays(gl.TRIANGLES, 0, 6);
 
     // Dual-Kawase blur on quarter-res volumetrics (W/4 -> W/8 -> W/4) removes all IGN stipple!
@@ -1680,6 +1772,7 @@ function drawFrame(isRecordingNow = false) {
   gl.uniform1f(uC.uCamZoom, state.camZoom);
   gl.uniform2f(uC.uCamCenter, state.camCenterX, state.camCenterY);
   gl.uniform1i(uC.uDebugMode, state.debugMode);
+  gl.uniform1f(uC.uHdrDecodeScale, hdrDecodeScale);
 
   gl.uniform1i(uC.uLayerLeft, layerL);
   gl.uniform1i(uC.uLayerRight, layerR);
@@ -1703,6 +1796,13 @@ function drawFrame(isRecordingNow = false) {
 }
 
 function render(now) {
+  // Pause cleanly while WebGL context is lost (resumed on webglcontextrestored)
+  if (!gl || glContextLost || gl.isContextLost()) {
+    lastFrameTime = now;
+    requestAnimationFrame(render);
+    return;
+  }
+
   // The frame-accurate offline renderer owns the GPU while it runs
   if (offlineRendering) {
     lastFrameTime = now;
@@ -2312,7 +2412,7 @@ const RENDER_PRESET = { width: 1440, height: 1080, fps: 60, bitrate: 24_000_000 
 // GPU snapshot per frame while the loop never yields a real frame: ~15 MB/frame in the GPU
 // process, so the tab died around frame ~1000 (~58%) of a 1716-frame render.
 const OVERLAY_BLIT_FRAG = `#version 300 es
-precision mediump float;
+precision highp float;
 in vec2 vUv;
 uniform sampler2D uOverlay;
 out vec4 fragColor;
@@ -2322,9 +2422,11 @@ let overlayBlitTex = null;
 
 // Draws the 2D VFX label canvas over the WebGL default framebuffer (premultiplied alpha)
 function blitOverlayIntoGl() {
-  if (!programs.overlayBlit) return;
+  if (!programs.overlayBlit || !gl || glContextLost || gl.isContextLost()) return;
   if (!overlayBlitTex) {
     overlayBlitTex = gl.createTexture();
+    overlayBlitWidth = 0;
+    overlayBlitHeight = 0;
     gl.activeTexture(gl.TEXTURE15);
     gl.bindTexture(gl.TEXTURE_2D, overlayBlitTex);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
@@ -2334,18 +2436,22 @@ function blitOverlayIntoGl() {
   }
   gl.activeTexture(gl.TEXTURE15);
   gl.bindTexture(gl.TEXTURE_2D, overlayBlitTex);
-  const prevFlip = gl.getParameter(gl.UNPACK_FLIP_Y_WEBGL);
-  const prevPremul = gl.getParameter(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL);
   gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
   gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, overlayCanvas);
-  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, prevFlip);
-  gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, prevPremul);
+  if (overlayBlitWidth !== overlayCanvas.width || overlayBlitHeight !== overlayCanvas.height) {
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, overlayCanvas);
+    overlayBlitWidth = overlayCanvas.width;
+    overlayBlitHeight = overlayCanvas.height;
+  } else {
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, overlayCanvas);
+  }
+  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+  gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
 
   gl.bindFramebuffer(gl.FRAMEBUFFER, null);
   gl.viewport(0, 0, canvas.width, canvas.height);
   gl.useProgram(programs.overlayBlit);
-  gl.uniform1i(gl.getUniformLocation(programs.overlayBlit, 'uOverlay'), 15);
+  gl.uniform1i(uniforms.overlayBlit.uOverlay, 15);
   gl.bindVertexArray(vao);
   gl.enable(gl.BLEND);
   gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
@@ -2908,48 +3014,41 @@ function bindAiGeneratorControls() {
 // -----------------------------------------------------------------------------
 // Application Bootstrap
 // -----------------------------------------------------------------------------
-async function fetchShader(relPath) {
-  const url = new URL(relPath, import.meta.url);
+async function fetchShaderUrl(url, label) {
   const res = await fetch(url);
-  if (!res.ok) throw new Error(`HTTP ${res.status} loading ${relPath}`);
+  if (!res.ok) throw new Error(`HTTP ${res.status} loading ${label}`);
   return res.text();
 }
 
-async function init() {
-  gl = canvas.getContext('webgl2', {
-    alpha: false,
-    antialias: false,
-    depth: false,
-    stencil: false,
-    powerPreference: 'high-performance',
-    preserveDrawingBuffer: false,
-  });
+function buildWebGlResources(shaderSources) {
+  const { vertSrc, relightSrc, volSrc, bloomSrc, compSrc } = shaderSources;
 
-  if (!gl) {
-    sceneMetaEl.textContent = 'WebGL2 unavailable';
-    showToast('WebGL2 is required for 2.5D PBR Relighting Studio', 6000);
-    return;
+  maxTextureSize = gl.getParameter(gl.MAX_TEXTURE_SIZE) || 4096;
+
+  // Prefer RGBA16F HDR render targets (supports both EXT_color_buffer_float and EXT_color_buffer_half_float)
+  const hasHalfFloatRender = Boolean(
+    gl.getExtension('EXT_color_buffer_float') || gl.getExtension('EXT_color_buffer_half_float')
+  );
+  if (hasHalfFloatRender) {
+    hdrInternalFormat = gl.RGBA16F;
+    hdrPixelType = gl.HALF_FLOAT;
+    hdrEncodeScale = 1.0;
+    hdrDecodeScale = 1.0;
+  } else {
+    hdrInternalFormat = gl.RGBA8;
+    hdrPixelType = gl.UNSIGNED_BYTE;
+    hdrEncodeScale = 0.25;
+    hdrDecodeScale = 4.0;
   }
-
-  // Enable RGBA16F HDR render targets cleanly with automatic RGBA8 fallback
-  const floatExt = gl.getExtension('EXT_color_buffer_float');
-  hdrInternalFormat = floatExt ? gl.RGBA16F : gl.RGBA8;
-  hdrPixelType = floatExt ? gl.HALF_FLOAT : gl.UNSIGNED_BYTE;
-
-  // Load & compile all 4 WebGL2 v2 shaders
-  const [vertSrc, relightSrc, volSrc, bloomSrc, compSrc] = await Promise.all([
-    fetchShader('./shaders/relight.vert'),
-    fetchShader('./shaders/relight.frag'),
-    fetchShader('./shaders/volumetric.frag'),
-    fetchShader('./shaders/bloom.frag'),
-    fetchShader('./shaders/composite.frag'),
-  ]);
 
   programs.relight = createProgram(vertSrc, relightSrc, 'relight.frag');
   programs.volumetric = createProgram(vertSrc, volSrc, 'volumetric.frag');
   programs.bloom = createProgram(vertSrc, bloomSrc, 'bloom.frag');
   programs.composite = createProgram(vertSrc, compSrc, 'composite.frag');
   programs.overlayBlit = createProgram(vertSrc, OVERLAY_BLIT_FRAG, 'overlay-blit');
+  overlayBlitTex = null;
+  overlayBlitWidth = 0;
+  overlayBlitHeight = 0;
 
   // Shared fullscreen quad VAO (location 0 across all programs)
   vao = gl.createVertexArray();
@@ -2976,7 +3075,7 @@ async function init() {
     'uNormalStrength', 'uFlipNormalX', 'uFlipNormalY',
     'uRoughnessMult', 'uMetallicMult', 'uTranslucencyStrength', 'uCausticStrength',
     'uShadowSamples', 'uShadowSteps', 'uPracShadowSamples', 'uPracShadowSteps',
-    'uDebugMode',
+    'uDebugMode', 'uHdrEncodeScale',
   ]);
   gl.useProgram(programs.relight);
   gl.uniform1i(uniforms.relight.uAlbedoMap, 0);
@@ -2990,10 +3089,12 @@ async function init() {
   uniforms.volumetric = cacheUniforms(programs.volumetric, [
     'uDepthMap', 'uTransmissionMap', 'uAspect', 'uLightPos',
     'uLightColor', 'uLightIntensity', 'uDepthScale', 'uVolumetricStrength',
+    'uHdrEncodeScale',
   ]);
 
   uniforms.bloom = cacheUniforms(programs.bloom, [
     'uSourceTex', 'uTexelSize', 'uMode', 'uThreshold', 'uSoftKnee',
+    'uHdrEncodeScale', 'uHdrDecodeScale',
   ]);
 
   uniforms.composite = cacheUniforms(programs.composite, [
@@ -3002,7 +3103,7 @@ async function init() {
     'uHdrTex', 'uBounceTex', 'uVolTex', 'uBloomTex', 'uShadowTex',
     'uAspect', 'uDepthScale', 'uFlipNormalX', 'uFlipNormalY', 'uNormalStrength',
     'uBounceStrength', 'uBloomStrength', 'uGrainStrength',
-    'uExposure', 'uVignette', 'uCamZoom', 'uCamCenter', 'uDebugMode',
+    'uExposure', 'uVignette', 'uCamZoom', 'uCamCenter', 'uDebugMode', 'uHdrDecodeScale',
     'uLayerLeft', 'uLayerRight', 'uSplitPos', 'uSplitActive', 'uSplitDir',
     'uLeftExtra', 'uLeftCuts', 'uRightExtra', 'uRightCuts', 'uBlendLayer', 'uBlendAmt',
     'uGizmoAlpha', 'uLightPos', 'uLightColor',
@@ -3022,11 +3123,86 @@ async function init() {
   gl.uniform1i(uniforms.composite.uOriginalMap, 11);
   gl.uniform1i(uniforms.composite.uShadowTex, 12);
 
-  // Initialize placeholder textures for all 7 PBR maps + optional original photo
+  uniforms.overlayBlit = cacheUniforms(programs.overlayBlit, ['uOverlay']);
+
+  fboState = {
+    width: 0,
+    height: 0,
+    main: null,
+    bounceHalf: null,
+    bounceQuarter: null,
+    vol: null,
+    volEighth: null,
+    volBlur: null,
+    bloomDown: [],
+  };
+
   for (const mapName of MAP_NAMES) {
     textures[mapName] = createPlaceholderTexture(mapName);
   }
   textures.original = createPlaceholderTexture('albedo');
+}
+
+async function init() {
+  gl = canvas.getContext('webgl2', {
+    alpha: false,
+    antialias: false,
+    depth: false,
+    stencil: false,
+    powerPreference: 'high-performance',
+    preserveDrawingBuffer: false,
+  });
+
+  if (!gl) {
+    sceneMetaEl.textContent = 'WebGL2 unavailable';
+    showToast('WebGL2 is required for 2.5D PBR Relighting Studio', 6000);
+    return;
+  }
+
+  // Handle GPU resets / sleep-wake / mobile backgrounding cleanly
+  canvas.addEventListener(
+    'webglcontextlost',
+    (e) => {
+      e.preventDefault();
+      glContextLost = true;
+      if (offlineRendering) offlineAbort = true;
+      if (mediaRecorder && mediaRecorder.state === 'recording') stopRecording();
+      showToast('WebGL2 context lost — waiting for GPU restore…', 5000);
+    },
+    false
+  );
+
+  canvas.addEventListener(
+    'webglcontextrestored',
+    () => {
+      glContextLost = false;
+      if (!cachedShaderSources) return;
+      try {
+        buildWebGlResources(cachedShaderSources);
+        for (const mapName of [...MAP_NAMES, 'original']) {
+          if (loadedImages[mapName]) uploadTextureImage(mapName, loadedImages[mapName]);
+        }
+        updateCanvasLayout();
+        showToast('WebGL2 context restored', 2200);
+      } catch (err) {
+        console.error('Failed to restore WebGL2 resources:', err);
+        showToast('Could not restore WebGL2 context — reload page', 6000);
+      }
+    },
+    false
+  );
+
+  // Statically analyzable `new URL(..., import.meta.url)` literals so both native ESM and `vite build` bundle shaders
+  const [vertSrc, relightSrc, volSrc, bloomSrc, compSrc] = await Promise.all([
+    fetchShaderUrl(new URL('./shaders/relight.vert', import.meta.url), 'relight.vert'),
+    fetchShaderUrl(new URL('./shaders/relight.frag', import.meta.url), 'relight.frag'),
+    fetchShaderUrl(new URL('./shaders/volumetric.frag', import.meta.url), 'volumetric.frag'),
+    fetchShaderUrl(new URL('./shaders/bloom.frag', import.meta.url), 'bloom.frag'),
+    fetchShaderUrl(new URL('./shaders/composite.frag', import.meta.url), 'composite.frag'),
+  ]);
+  cachedShaderSources = { vertSrc, relightSrc, volSrc, bloomSrc, compSrc };
+
+  buildWebGlResources(cachedShaderSources);
 
   bindControls();
   syncAllUiFromState();

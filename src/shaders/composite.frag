@@ -36,6 +36,7 @@ uniform float uVignette;
 uniform float uCamZoom;
 uniform vec2 uCamCenter;
 uniform int uDebugMode;
+uniform float uHdrDecodeScale; // 1.0 for RGBA16F, 4.0 for RGBA8 fallback
 
 // Studio Dual-Layer Vertical Scanner (supports both Director's Cut & manual Breakdown Wipe!)
 // Layer IDs:
@@ -232,10 +233,10 @@ void main() {
                     (uBlendAmt > 0.001 && uBlendLayer == 0);
   vec3 beautySrgb = vec3(0.0);
   if (needBeauty) {
-    vec3 hdr = texture(uHdrTex, uv).rgb;
-    vec3 bleed = computeColorBleed(uv, N, fragZ, albedo, metallic, ign);
-    vec3 vol = texture(uVolTex, uv).rgb;
-    vec3 bloom = texture(uBloomTex, uv).rgb * uBloomStrength;
+    vec3 hdr = texture(uHdrTex, uv).rgb * uHdrDecodeScale;
+    vec3 bleed = computeColorBleed(uv, N, fragZ, albedo, metallic, ign) * uHdrDecodeScale;
+    vec3 vol = texture(uVolTex, uv).rgb * uHdrDecodeScale;
+    vec3 bloom = texture(uBloomTex, uv).rgb * uHdrDecodeScale * uBloomStrength;
 
     vec3 totalLinear = (hdr + bleed + vol + bloom) * uExposure;
 
@@ -244,7 +245,7 @@ void main() {
     float vig = 1.0 - clamp(dot(vc, vc) * uVignette, 0.0, 0.38);
     totalLinear *= vig;
 
-    vec3 mapped = acesFilm(totalLinear);
+    vec3 mapped = acesFilm(clamp(totalLinear, vec3(0.0), vec3(60000.0)));
     beautySrgb = linearToSrgb(mapped);
     float grain = (ign - 0.5) * (uGrainStrength / 255.0);
     beautySrgb = clamp(beautySrgb + vec3(grain), 0.0, 1.0);
@@ -296,7 +297,7 @@ void main() {
     float ringMask = 1.0 - smoothstep(0.0007, 0.0019, abs(dist - ringR));
     float darkRim = 1.0 - smoothstep(0.0018, 0.0036, abs(dist - ringR));
     float darkCore = 1.0 - smoothstep(0.0032, 0.0052, dist);
-    if (behind) {
+    if (behind && dist > 1e-4) {
       float ang = atan(p.y, p.x);
       float dash = step(0.0, sin(ang * 10.0));
       ringMask *= dash;

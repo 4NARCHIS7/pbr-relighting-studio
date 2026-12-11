@@ -57,6 +57,7 @@ uniform int uPracShadowSteps;
 // 0=Final, 1=Albedo, 2=Normal, 3=Depth, 4=Metallic, 5=Roughness,
 // 6=Transmission, 7=Emission, 8=Shadows+Caustics, 9=Contact AO
 uniform int uDebugMode;
+uniform float uHdrEncodeScale; // 1.0 for RGBA16F, 0.25 for RGBA8 fallback
 
 const float PI = 3.14159265359;
 const float TWO_PI = 6.28318530718;
@@ -358,7 +359,7 @@ vec3 traceColoredShadowRay(
       // Energy-conserving glass caustics inside shadows from low-roughness glass!
       if (computeCaustics && uCausticStrength > 0.01 && maxOccT > 0.16) {
         float occRough = clamp(textureLod(uRoughnessMap, samplePos.xy, 0.0).r * uRoughnessMult, 0.035, 1.0);
-        float occIsGlass = smoothstep(0.32, 0.10, occRough);
+        float occIsGlass = 1.0 - smoothstep(0.10, 0.32, occRough);
 
         if (occIsGlass > 0.05) {
           // Sample smoothed mip-1.8 normal to suppress high-frequency AI normal noise
@@ -374,8 +375,9 @@ vec3 traceColoredShadowRay(
           float NdotL_occ = abs(dot(N_occ, L_3D));
           float edgeRimDark = 1.0 - pow(1.0 - clamp(NdotL_occ, 0.0, 1.0), 2.6);
 
-          // Directional refracted alignment lobe (causes caustics to dance as light sweeps!)
-          vec3 refrDir = refract(-L_3D, N_occ, 0.67);
+          // Directional refracted alignment lobe (orient N_occ against incident ray -L_3D for backlit glass!)
+          vec3 N_refr = faceforward(N_occ, -L_3D, N_occ);
+          vec3 refrDir = refract(-L_3D, N_refr, 0.67);
           float focusAlign = pow(max(dot(refrDir, -L_3D), 0.0), 3.0);
           float causticCore = (0.35 + curvature * 2.4) * focusAlign * edgeRimDark;
 
@@ -460,7 +462,7 @@ void evalPointLightPBR(
   float dist = length(lightVec);
   vec3 L = lightVec / max(dist, 1e-5);
 
-  float NdotV = max(dot(N, V), 0.001);
+  float NdotV = clamp(dot(N, V), 0.001, 1.0);
   float NdotL = max(dot(N, L), 0.0);
 
   float attenuation = 1.0 / (dist * dist + lightRadius * lightRadius + 0.045);
@@ -474,7 +476,9 @@ void evalPointLightPBR(
     lightVec + centerToRay * clamp(lightRadius / max(length(centerToRay), 1e-5), 0.0, 1.0);
   vec3 L_spec = closestPoint / max(length(closestPoint), 1e-5);
 
-  vec3 H_spec = normalize(V + L_spec);
+  vec3 hSpecVec = V + L_spec;
+  float hSpecLen = length(hSpecVec);
+  vec3 H_spec = (hSpecLen > 1e-5) ? (hSpecVec / hSpecLen) : N;
   float NdotL_spec = max(dot(N, L_spec), 0.0);
   float NdotH_spec = max(dot(N, H_spec), 0.0);
   float HdotV_spec = max(dot(H_spec, V), 0.0);
@@ -487,14 +491,21 @@ void evalPointLightPBR(
   float G = G_Smith(NdotV, NdotL_spec, roughness);
   vec3 F_spec = F_Schlick(HdotV_spec, F0);
 
-  vec3 specular = (D * G * F_spec) / max(4.0 * NdotV * NdotL_spec, 0.001);
+  vec3 specular = (NdotL_spec > 0.0)
+    ? ((D * G * F_spec) / max(4.0 * NdotV * NdotL_spec, 0.001))
+    : vec3(0.0);
   float horizonFade = smoothstep(-lightRadius / max(dist, 0.06) - 0.02, 0.045, dot(N, L));
 
-  // Diffuse (energy-conserved Lambertian)
-  vec3 H_diff = normalize(V + L);
-  vec3 F_diff = F_Schlick(max(dot(H_diff, V), 0.0), F0);
-  vec3 kD = (vec3(1.0) - F_diff) * (1.0 - metallic);
-  vec3 diffuse = (kD * albedo / PI) * NdotL;
+  // Diffuse (energy-conserved Lambertian; guard normalize(V + L) for backlit L == -V!)
+  vec3 diffuse = vec3(0.0);
+  if (NdotL > 0.0) {
+    vec3 hDiffVec = V + L;
+    float hDiffLen = length(hDiffVec);
+    vec3 H_diff = (hDiffLen > 1e-5) ? (hDiffVec / hDiffLen) : N;
+    vec3 F_diff = F_Schlick(max(dot(H_diff, V), 0.0), F0);
+    vec3 kD = (vec3(1.0) - F_diff) * (1.0 - metallic);
+    diffuse = (kD * albedo / PI) * NdotL;
+  }
 
   // Backlit Subsurface Translucency (Barré-Brisebois GDC 2011):
   // - Sheer linen fabric (isGlass ~ 0): rich warm backlit glow through vertical folds
@@ -504,10 +515,12 @@ void evalPointLightPBR(
   float maxT = max(transmission.r, max(transmission.g, transmission.b));
 
   if (maxT > 0.01 && uTranslucencyStrength > 0.001) {
-    vec3 H_back = normalize(L + N * mix(0.32, 0.22, isGlass));
+    vec3 hBackVec = L + N * mix(0.32, 0.22, isGlass);
+    float hBackLen = length(hBackVec);
+    vec3 H_back = (hBackLen > 1e-5) ? (hBackVec / hBackLen) : L;
     float forwardScatter = pow(clamp(dot(V, -H_back), 0.0, 1.0), mix(1.55, 3.8, isGlass));
     float wrappedBack = clamp((-dot(N, L) + 0.55) / 1.55, 0.0, 1.0);
-    float behindFactor = smoothstep(0.16, -0.02, lightPos3D.z - fragPos3D.z);
+    float behindFactor = 1.0 - smoothstep(-0.02, 0.16, lightPos3D.z - fragPos3D.z);
 
     // Sheer linen scatters backlit sun broadly across ALL folds (with Beer-Lambert fold
     // thickness shading from `transmission`, softer distance floor so no white laser beam!)
@@ -546,7 +559,7 @@ void main() {
   vec3 emission = sampleEmission(vUv);
 
   float maxT = max(transmission.r, max(transmission.g, transmission.b));
-  float isGlass = smoothstep(0.35, 0.12, roughness);
+  float isGlass = 1.0 - smoothstep(0.12, 0.35, roughness);
   bool fragIsTranslucent = maxT > 0.012;
 
   // Early-out pure map debug views (outHdr carries raw display values; composite skips ACES)
@@ -566,7 +579,7 @@ void main() {
   vec3 camPos3D = vec3(0.0, 0.0, 2.2);
   vec3 V = normalize(camPos3D - fragPos3D);
   vec3 R = reflect(-V, N);
-  float NdotV = max(dot(N, V), 0.001);
+  float NdotV = clamp(dot(N, V), 0.001, 1.0);
 
   // 3. Depth-Horizon Contact AO + Frostbite Specular Occlusion
   float contactAO = computeContactAO(vUv, fragZ, N, ign);
@@ -590,7 +603,7 @@ void main() {
   float keySurfMaxE = max(keySurfE0.r, max(keySurfE0.g, keySurfE0.b));
   float keySurfMaxT = max(keySurfT0.r, max(keySurfT0.g, keySurfT0.b));
   float keyInLamp = smoothstep(0.03, 0.14, keySurfMaxE)
-    * smoothstep(keySurfZ0 + 0.035, keySurfZ0 - 0.012, uLightPos.z)
+    * (1.0 - smoothstep(keySurfZ0 - 0.012, keySurfZ0 + 0.035, uLightPos.z))
     * smoothstep(keySurfZ0 - 0.135, keySurfZ0 - 0.065, uLightPos.z);
   // Solid opaque cavity trapping (e.g. inside solid metal Bialetti z=0.26..0.315, NOT open air behind curtain z<0.22!)
   float isOpaqueSolidSurf = (1.0 - smoothstep(0.008, 0.03, keySurfMaxT)) * (1.0 - smoothstep(0.02, 0.08, keySurfMaxE));
@@ -663,7 +676,7 @@ void main() {
     float pracFarBias = uShadowBias * 1.05;
 
     vec3 pracShadow = vec3(1.0);
-    if (isEmitter < 0.99) {
+    if (isEmitter < 0.99 && uDepthScale > 0.0005) {
       int pSamples = clamp(uPracShadowSamples, 1, 4);
       int pSteps = clamp(uPracShadowSteps, 16, PRACTICAL_SHADOW_STEPS);
       vec3 sumPrac = vec3(0.0);
@@ -718,7 +731,7 @@ void main() {
   float keyVis = clamp(max(keyShadowRGB.r, max(keyShadowRGB.g, keyShadowRGB.b)), 0.0, 1.0);
   float keyInFront = smoothstep(fragZ - 0.12, fragZ + 0.16, uLightPos.z);
   float litRoomFactor = mix(0.08, 1.0, max(keyVis * 0.90, keyInFront * 0.65));
-  float rimFresnel = (1.0 - keyInFront) * pow(1.0 - NdotV, 2.8) * 0.12;
+  float rimFresnel = (1.0 - keyInFront) * pow(max(1.0 - NdotV, 0.0), 2.8) * 0.12;
 
   float roomRadiance = (uLightIntensity * keyExposed * (0.13 * litRoomFactor + rimFresnel)) + pracStr * 0.15;
   float specIblScale = uAmbientFill * mix(1.10, 0.35, roughness) + metallic * roomRadiance * mix(0.85, 0.35, roughness);
@@ -732,7 +745,10 @@ void main() {
   vec3 hdrColor = ambientDiffuse + ambientSpec + ambientTrans + keyTotal + pracTotal + selfEmission;
   vec3 bounceColor = keyDiff + pracDiff + selfEmission * 0.55;
 
-  outHdr = vec4(max(hdrColor, vec3(0.0)), 1.0);
-  outBounce = vec4(max(bounceColor, vec3(0.0)), 1.0);
-  outShadow = vec4(max(keyShadowRGB, vec3(0.0)), contactAO);
+  // Clamp below RGBA16F max (65504) to prevent +Inf -> NaN in ACES, and apply RGBA8 encode scale when active
+  vec3 safeHdr = clamp(hdrColor, vec3(0.0), vec3(60000.0)) * uHdrEncodeScale;
+  vec3 safeBounce = clamp(bounceColor, vec3(0.0), vec3(60000.0)) * uHdrEncodeScale;
+  outHdr = vec4(safeHdr, 1.0);
+  outBounce = vec4(safeBounce, 1.0);
+  outShadow = vec4(clamp(keyShadowRGB, vec3(0.0), vec3(16.0)), contactAO);
 }

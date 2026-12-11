@@ -13,6 +13,7 @@ uniform vec3 uLightColor;
 uniform float uLightIntensity;
 uniform float uDepthScale;
 uniform float uVolumetricStrength;
+uniform float uHdrEncodeScale; // 1.0 for RGBA16F, 0.25 for RGBA8 fallback
 
 const int VOL_STEPS = 18;
 const int OCC_STEPS = 16;
@@ -114,5 +115,5 @@ void main() {
   }
 
   vec3 shafts = (accum / float(VOL_STEPS)) * uLightColor * uLightIntensity * uVolumetricStrength * lightExposed * 0.42;
-  fragColor = vec4(min(shafts, vec3(2.5)), 1.0);
+  fragColor = vec4(min(shafts, vec3(2.5)) * uHdrEncodeScale, 1.0);
 }
